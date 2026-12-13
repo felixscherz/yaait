@@ -238,7 +238,7 @@ impl App {
         if let Some(report) = &initial_report {
             validate_report(report)?;
         }
-        let now = (self.clock)();
+        let now = chrono::SubsecRound::trunc_subsecs((self.clock)(), 6);
         let manifest = TrackerManifest {
             schema_version: 1,
             id: request.id.clone(),
@@ -340,7 +340,7 @@ impl App {
             validate_report(report)?;
         }
         manifest.settings = prepared.public_settings;
-        manifest.updated_at = (self.clock)();
+        manifest.updated_at = chrono::SubsecRound::trunc_subsecs((self.clock)(), 6);
         self.registry.replace_setup(&manifest, &prepared.secrets)?;
         let mut warnings = Vec::new();
         if let Some(report) = initial_report {
@@ -365,7 +365,7 @@ impl App {
         self.ensure_provider(&manifest)?;
         if manifest.enabled != enabled {
             manifest.enabled = enabled;
-            manifest.updated_at = (self.clock)();
+            manifest.updated_at = chrono::SubsecRound::trunc_subsecs((self.clock)(), 6);
             self.registry.replace_manifest(&manifest)?;
         }
         Ok(ServiceResult::clean(TrackerData {
@@ -1015,9 +1015,9 @@ mod tests {
         provider: Arc<FakeProvider>,
         offset: Arc<std::sync::Mutex<chrono::Duration>>,
     ) -> App {
-        let mut app = App::new(registry)
-            .unwrap()
-            .with_clock(move || Utc::now() + *offset.lock().unwrap());
+        let mut app = App::new(registry).unwrap().with_clock(move || {
+            Utc::now() + chrono::Duration::nanoseconds(789) + *offset.lock().unwrap()
+        });
         app.register_provider(provider);
         app
     }
