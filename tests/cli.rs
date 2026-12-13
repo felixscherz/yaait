@@ -350,6 +350,14 @@ fn debug_shows_the_effective_application_directories() {
         response["data"]["cache_dir"],
         expected.cache_dir().to_string_lossy().as_ref()
     );
+    assert_eq!(
+        response["data"]["history_file"],
+        expected
+            .data_dir()
+            .join("history.sqlite3")
+            .to_string_lossy()
+            .as_ref()
+    );
 }
 
 #[test]
@@ -1550,4 +1558,350 @@ fn max_age_rejects_invalid_durations_and_conflicts_with_refresh() {
             "{message}"
         );
     }
+}
+
+/// Runs `yaait --format json history` and checks the exit status.
+#[cfg(unix)]
+fn run_history(home: &std::path::Path, args: &[&str], code: i32) -> Value {
+    let output = yaait_in(home)
+        .args(["--format", "json", "history"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["schema_version"], 2);
+    assert_eq!(response["command"], "history");
+    response
+}
+
+/// Observations per tracker ID in a `history` response.
+#[cfg(unix)]
+fn observation_count(response: &Value, id: &str) -> usize {
+    response["data"]["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|observation| observation["tracker_id"] == id)
+        .count()
+}
+
+/// Rows of a tracker in a history table, read straight from the database.
+#[cfg(unix)]
+fn history_rows(home: &std::path::Path, table: &str, id: &str) -> i64 {
+    let connection = rusqlite::Connection::open(isolated_paths(home).history_file()).unwrap();
+    connection
+        .query_row(
+            &format!("SELECT count(*) FROM {table} WHERE tracker_id = ?1"),
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn history_records_fetches_and_failures_of_two_trackers_of_one_provider() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[("litellm-a", "sk-active"), ("litellm-b", "sk-active")],
+    );
+    // Setup fetched and recorded one report per tracker.
+    let response = run_history(home.path(), &[], 0);
+    assert_eq!(observation_count(&response, "litellm-a"), 1);
+    assert_eq!(observation_count(&response, "litellm-b"), 1);
+
+    // Cached reports are not recorded again; fetched ones are.
+    run_usage(home.path(), &[], 0);
+    let response = run_history(home.path(), &[], 0);
+    assert_eq!(observation_count(&response, "litellm-a"), 1);
+    run_usage(home.path(), &["--refresh"], 0);
+    let response = run_history(home.path(), &["--details"], 0);
+    assert_eq!(observation_count(&response, "litellm-a"), 2);
+    assert_eq!(observation_count(&response, "litellm-b"), 2);
+    assert_eq!(response["ok"], true);
+    let observation = &response["data"]["observations"][0];
+    for key in [
+        "tracker_id",
+        "provider",
+        "tracker_generation",
+        "observed_at",
+        "identity",
+        "metrics",
+    ] {
+        assert!(observation.get(key).is_some(), "{key}: {observation}");
+    }
+    assert_eq!(observation["provider"], "litellm");
+    let budget = observation["metrics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|metric| metric["id"] == "budget")
+        .unwrap_or_else(|| panic!("{observation}"));
+    assert_eq!(budget["id"], "budget");
+    assert_eq!(budget["kind"], "quota");
+    assert_eq!(budget["tier"], "primary");
+    assert_eq!(budget["unit"], "usd");
+    assert_eq!(budget["used"], 2.0);
+    assert_eq!(budget["limit"], 10.0);
+    // Unknown values are null, not zero or missing.
+    assert_eq!(budget["value"], Value::Null);
+    assert_eq!(budget["resets_at"], Value::Null);
+    assert_eq!(response["data"]["failures"], serde_json::json!([]));
+    // Newest first.
+    let times: Vec<chrono::DateTime<chrono::Utc>> = response["data"]["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| serde_json::from_value(o["observed_at"].clone()).unwrap())
+        .collect();
+    assert!(times.windows(2).all(|pair| pair[0] >= pair[1]), "{times:?}");
+    // The primary view leaves detail metrics out; --details includes them.
+    let primary = run_history(home.path(), &[], 0);
+    for observation in primary["data"]["observations"].as_array().unwrap() {
+        for metric in observation["metrics"].as_array().unwrap() {
+            assert_eq!(metric["tier"], "primary", "{metric}");
+        }
+    }
+    let details_metrics = response["data"]["observations"][0]["metrics"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(details_metrics > 1, "{response}");
+
+    // A failing tracker falls back to a stale report, which isn't recorded;
+    // the failure is.
+    register_tracker(
+        home.path(),
+        "litellm-broken",
+        "litellm",
+        "sk-broken",
+        serde_json::json!({"base_url": server.base_url(), "window": "30d"}),
+    );
+    age_cached_report(
+        home.path(),
+        "litellm-a",
+        "litellm-broken",
+        chrono::Duration::hours(1),
+    );
+    let usage = run_usage(home.path(), &["--tracker", "litellm-broken"], 2);
+    assert_eq!(usage_entry(&usage, "litellm-broken")["stale"], true);
+    let response = run_history(home.path(), &["--tracker", "litellm-broken"], 0);
+    assert_eq!(response["data"]["observations"], serde_json::json!([]));
+    let failures = response["data"]["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["tracker_id"], "litellm-broken");
+    assert_eq!(failures[0]["provider"], "litellm");
+    assert_eq!(failures[0]["code"], "invalid_provider_response");
+    assert!(failures[0]["attempted_at"].is_string());
+
+    // Filters: trackers, metrics, time, and limit.
+    let response = run_history(home.path(), &["--tracker", "litellm-b"], 0);
+    assert_eq!(observation_count(&response, "litellm-a"), 0);
+    assert_eq!(observation_count(&response, "litellm-b"), 2);
+    assert_eq!(response["data"]["failures"], serde_json::json!([]));
+    let response = run_history(home.path(), &["--metric", "budget", "--limit", "1"], 0);
+    assert_eq!(
+        response["data"]["observations"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(response["data"]["failures"].as_array().unwrap().len(), 1);
+    let response = run_history(home.path(), &["--metric", "no-such-metric"], 0);
+    assert_eq!(response["data"]["observations"], serde_json::json!([]));
+    let response = run_history(
+        home.path(),
+        &[
+            "--since",
+            "2000-01-01T00:00:00Z",
+            "--until",
+            "2000-01-02T00:00:00Z",
+        ],
+        0,
+    );
+    assert_eq!(response["data"]["observations"], serde_json::json!([]));
+    assert_eq!(response["data"]["failures"], serde_json::json!([]));
+    let response = run_history(home.path(), &["--since", "1h"], 0);
+    assert_eq!(
+        response["data"]["observations"].as_array().unwrap().len(),
+        4
+    );
+    let response = run_history(home.path(), &["--tracker", "no-such-tracker"], 1);
+    assert_eq!(response["errors"][0]["code"], "tracker_not_found");
+
+    // Human output: one line per observation and primary metric, newest
+    // first, with failures in between.
+    let output = yaait_in(home.path()).arg("history").output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 5, "{stdout}");
+    assert!(
+        lines[0].ends_with("  litellm-broken  fetch failed: invalid_provider_response"),
+        "{stdout}"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.ends_with("  budget  used $2.00 of $10.00"))
+            .count(),
+        4,
+        "{stdout}"
+    );
+    // Tracker IDs are padded to the longest one.
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("  litellm-a       budget  ")),
+        "{stdout}"
+    );
+    let details = yaait_in(home.path())
+        .args(["history", "--details", "--tracker", "litellm-a"])
+        .output()
+        .unwrap();
+    let details = String::from_utf8(details.stdout).unwrap();
+    assert!(details.lines().count() > 2, "{details}");
+    assert!(details.contains("  counter "), "{details}");
+    let empty = yaait_in(home.path())
+        .args([
+            "history",
+            "--since",
+            "2000-01-01T00:00:00Z",
+            "--until",
+            "2000-01-02T00:00:00Z",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(empty.stdout).unwrap(),
+        "no history recorded in this period\n"
+    );
+    for text in [&stdout, &details] {
+        assert!(!text.contains("sk-"), "credential leaked: {text}");
+    }
+    let database = std::fs::read(isolated_paths(home.path()).history_file()).unwrap();
+    assert!(
+        !database.windows(3).any(|window| window == b"sk-"),
+        "credential stored in history"
+    );
+
+    // Removing a tracker deletes its history and keeps the other's.
+    let output = yaait_in(home.path())
+        .args(["--format", "json", "remove", "--yes", "litellm-a"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let removed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(removed["warnings"], serde_json::json!([]));
+    assert_eq!(history_rows(home.path(), "observations", "litellm-a"), 0);
+    assert_eq!(history_rows(home.path(), "observations", "litellm-b"), 2);
+    assert_eq!(
+        history_rows(home.path(), "fetch_failures", "litellm-broken"),
+        1
+    );
+    let response = run_history(home.path(), &[], 0);
+    assert_eq!(observation_count(&response, "litellm-a"), 0);
+    assert_eq!(observation_count(&response, "litellm-b"), 2);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(isolated_paths(home.path()).history_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unwritable_history_warns_but_usage_succeeds() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[("litellm-a", "sk-active"), ("litellm-b", "sk-active")],
+    );
+    let history = isolated_paths(home.path()).history_file();
+    std::fs::remove_file(&history).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", history.display()));
+    }
+    std::fs::create_dir(&history).unwrap();
+
+    let response = run_usage(home.path(), &["--refresh"], 0);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["data"]["trackers"].as_array().unwrap().len(), 2);
+    let warnings = response["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{response}");
+    assert_eq!(warnings[0]["code"], "history_unavailable");
+    assert!(
+        !warnings[0]
+            .to_string()
+            .contains(&*history.to_string_lossy())
+    );
+
+    let output = yaait_in(home.path())
+        .args(["usage", "--refresh"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("litellm-a:"), "{stdout}");
+    assert!(
+        stderr.contains("warning: [history_unavailable]"),
+        "{stderr}"
+    );
+
+    // Reading the history is the command's job, so there it is an error.
+    let response = run_history(home.path(), &[], 1);
+    assert_eq!(response["errors"][0]["code"], "history_unavailable");
+}
+
+#[test]
+fn history_rejects_invalid_arguments() {
+    for args in [
+        &["--since", "7"][..],
+        &["--since", "1w"],
+        &["--until", "yesterday"],
+        &["--limit", "0"],
+        &["--limit", "-1"],
+    ] {
+        let output = yaait()
+            .args(["--format", "json", "history"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["errors"][0]["code"], "invalid_input", "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn history_until_must_not_precede_since() {
+    let home = tempfile::tempdir().unwrap();
+    let response = run_history(home.path(), &["--since", "1h", "--until", "2h"], 1);
+    assert_eq!(response["errors"][0]["code"], "invalid_input");
+    // Without trackers there is no history, and no database is created.
+    let response = run_history(home.path(), &[], 0);
+    assert_eq!(
+        response["data"],
+        serde_json::json!({"observations": [], "failures": []})
+    );
+    assert!(!isolated_paths(home.path()).history_file().exists());
 }

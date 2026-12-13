@@ -12,6 +12,7 @@ pub struct Rendered {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
     /// The detailed usage view, which also says where each report came from.
+    /// `history` sends every metric in its data either way.
     pub details: bool,
 }
 
@@ -30,6 +31,7 @@ pub fn render_with(envelope: &Envelope, options: Options) -> Rendered {
             }
         }
         "check" => render_check(&envelope.data),
+        "history" => render_history(&envelope.data),
         "list" => render_tracker_list(&envelope.data),
         "show" => render_tracker_detail(&envelope.data),
         "add" => confirmation("added tracker", &envelope.data),
@@ -132,6 +134,92 @@ fn render_check(data: &Value) -> String {
         ),
     );
     out
+}
+
+/// One line per metric of each observation and one per failed fetch, newest
+/// first, with the tracker IDs aligned.
+fn render_history(data: &Value) -> String {
+    let empty = Vec::new();
+    let observations = data
+        .get("observations")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    let failures = data
+        .get("failures")
+        .and_then(Value::as_array)
+        .unwrap_or(&empty);
+    // (time, tracker, text), sorted newest first.
+    let mut rows: Vec<(chrono::DateTime<chrono::FixedOffset>, &str, String)> = Vec::new();
+    for observation in observations {
+        let Some(at) = text(observation, "observed_at").and_then(parse_time) else {
+            continue;
+        };
+        let tracker = text(observation, "tracker_id").unwrap_or("unknown");
+        let metrics = observation
+            .get("metrics")
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        if metrics.is_empty() {
+            rows.push((at, tracker, "no metrics".into()));
+        }
+        for metric in metrics {
+            let id = text(metric, "id").unwrap_or("metric");
+            rows.push((at, tracker, format!("{id}  {}", history_amount(metric))));
+        }
+    }
+    for failure in failures {
+        let Some(at) = text(failure, "attempted_at").and_then(parse_time) else {
+            continue;
+        };
+        let tracker = text(failure, "tracker_id").unwrap_or("unknown");
+        let code = text(failure, "code").unwrap_or("unknown");
+        rows.push((at, tracker, format!("fetch failed: {code}")));
+    }
+    if rows.is_empty() {
+        return "no history recorded in this period\n".into();
+    }
+    // Stable, so the metrics of one observation keep their order.
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+    let width = rows.iter().map(|row| row.1.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (at, tracker, line) in rows {
+        let at = at.format("%Y-%m-%d %H:%M:%SZ");
+        push_line(&mut out, 0, &format!("{at}  {tracker:<width$}  {line}"));
+    }
+    out
+}
+
+/// A history metric's amounts in a few words, such as "used 42 of 100
+/// percent". Unknown amounts read as unknown, never zero.
+fn history_amount(metric: &Value) -> String {
+    let unit = text(metric, "unit").unwrap_or("");
+    if let Some(value) = number(metric, "value") {
+        let kind = text(metric, "kind").unwrap_or("value");
+        return format!("{kind} {}", amount_with_unit(value, unit));
+    }
+    let limit = number(metric, "limit");
+    let remaining = number(metric, "remaining");
+    let used = number(metric, "used").or_else(|| {
+        limit
+            .zip(remaining)
+            .map(|(limit, remaining)| (limit - remaining).max(0.0))
+    });
+    match (used, remaining, limit) {
+        (Some(used), _, Some(limit)) => format!(
+            "used {} of {}{}",
+            fmt_amount(used, unit),
+            fmt_amount(limit, unit),
+            unit_suffix(unit, limit)
+        ),
+        (Some(used), _, None) => format!("used {}", amount_with_unit(used, unit)),
+        (None, Some(remaining), _) => format!("remaining {}", amount_with_unit(remaining, unit)),
+        (None, None, Some(limit)) => format!("limit {}", amount_with_unit(limit, unit)),
+        (None, None, None) => "unknown".into(),
+    }
+}
+
+fn parse_time(raw: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(raw).ok()
 }
 
 /// Why a tracker passed or failed the check, in a few words.
@@ -466,7 +554,7 @@ fn render_provider_detail(data: &Value) -> String {
 
 fn render_debug(data: &Value) -> String {
     let mut out = String::new();
-    for key in ["app_dir", "cache_dir"] {
+    for key in ["app_dir", "cache_dir", "history_file"] {
         if let Some(value) = text(data, key) {
             push_line(&mut out, 0, &format!("{key}: {value}"));
         }

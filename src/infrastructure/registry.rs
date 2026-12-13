@@ -45,6 +45,11 @@ impl AppPaths {
         self.trackers_root().join(id.as_str())
     }
 
+    /// The usage history database, in the data directory.
+    pub fn history_file(&self) -> PathBuf {
+        self.data_root.join(super::history::HISTORY_FILE)
+    }
+
     pub fn tracker_cache(&self, id: &TrackerId) -> PathBuf {
         self.cache_root.join("trackers").join(id.as_str())
     }

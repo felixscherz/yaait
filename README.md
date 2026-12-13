@@ -58,6 +58,17 @@ tracker's last report from the past 24 hours, marked `stale`, next to the
 error; `check` never relies on stale reports. See
 [Data freshness](https://felixscherz.github.io/yaait/usage/#data-freshness).
 
+Every fetched report and every failed fetch is recorded in a SQLite database
+in the data directory, so usage can be compared over time. `yaait history`
+shows it, newest first, and `yaait remove` deletes a tracker's history:
+
+```sh
+yaait history --tracker claude-work --since 24h
+```
+
+See [History](https://felixscherz.github.io/yaait/usage/#history) for the
+options and the database schema.
+
 ## Supported providers
 
 | Provider | Reports | Setup guide |

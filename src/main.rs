@@ -10,8 +10,9 @@ use dialoguer::Select;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use yaait::{
-    AddRequest, App, AppPaths, CheckCriteria, CheckMode, FileRegistry, ProviderDescriptor,
-    ProviderId, SetupFieldKind, SetupInput, TrackerError, TrackerId, UsageOptions,
+    AddRequest, App, AppPaths, CheckCriteria, CheckMode, FileRegistry, HistoryRequest,
+    ProviderDescriptor, ProviderId, SetupFieldKind, SetupInput, TimeBound, TrackerError, TrackerId,
+    UsageOptions,
     application::{RemovedData, ServiceResult},
     presentation::{Envelope, human},
     providers::{
@@ -25,7 +26,7 @@ use yaait::{
     name = "yaait",
     version,
     about = "Track AI usage and remaining budgets across providers and subscriptions",
-    after_help = "Getting started:\n  1. Discover providers:     yaait providers list\n  2. Inspect setup fields:   yaait providers describe github-copilot\n  3. Add a subscription:     yaait add --provider github-copilot copilot-personal\n  4. Check remaining usage:  yaait usage\n\nEach tracker represents one subscription or API account. Add another tracker\nwith a different ID for a work subscription or another account, even for the\nsame provider. Interactive setup prompts for the provider's credentials.\nFor automated setup, pass --input - to read a JSON object from stdin; use\nproviders describe <PROVIDER_ID> to discover the required fields.\n\nReporting:\n  yaait usage --tracker copilot-personal  Report one tracker\n  yaait usage --refresh                  Fetch fresh usage instead of cached data\n  yaait usage --max-age 30s              Accept cached usage up to 30 seconds old\n  yaait usage --details                  Include all available metrics\n  yaait --format json usage --details    Detailed structured output for agents\n\nChecking budgets (exit 0 = pass, 3 = fail, 1 = error):\n  yaait check                            Every enabled tracker has budget left\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --any                      At least one tracker has budget left\n\nRun yaait <COMMAND> --help for command options, or yaait providers --help\nfor provider discovery commands."
+    after_help = "Getting started:\n  1. Discover providers:     yaait providers list\n  2. Inspect setup fields:   yaait providers describe github-copilot\n  3. Add a subscription:     yaait add --provider github-copilot copilot-personal\n  4. Check remaining usage:  yaait usage\n\nEach tracker represents one subscription or API account. Add another tracker\nwith a different ID for a work subscription or another account, even for the\nsame provider. Interactive setup prompts for the provider's credentials.\nFor automated setup, pass --input - to read a JSON object from stdin; use\nproviders describe <PROVIDER_ID> to discover the required fields.\n\nReporting:\n  yaait usage --tracker copilot-personal  Report one tracker\n  yaait usage --refresh                  Fetch fresh usage instead of cached data\n  yaait usage --max-age 30s              Accept cached usage up to 30 seconds old\n  yaait usage --details                  Include all available metrics\n  yaait --format json usage --details    Detailed structured output for agents\n\nChecking budgets (exit 0 = pass, 3 = fail, 1 = error):\n  yaait check                            Every enabled tracker has budget left\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --any                      At least one tracker has budget left\n\nHistory of fetched usage:\n  yaait history                          The past 7 days, newest first\n  yaait history --tracker claude-work --since 24h\n\nRun yaait <COMMAND> --help for command options, or yaait providers --help\nfor provider discovery commands."
 )]
 struct Cli {
     /// Output format for command results
@@ -72,9 +73,14 @@ enum Command {
         after_help = "Exit status: 0 when the check passes and 3 when it fails, also when a tracker\nfailed to report but its result could not change the outcome. 1 on errors,\nincluding when a tracker that failed to report could have changed the\noutcome.\n\nA tracker passes when its assessment is available or low and, with\n--min-remaining, its remaining ratio is at least the threshold. Exhausted\ntrackers fail. Unknown trackers fail unless --allow-unknown is given. With\n--min-remaining, trackers without a ratio, such as balances, fail unless\n--allow-unknown is given.\n\n--min-remaining takes a percentage such as 20%, the recommended form, or a\nbare number read as a fraction: 0.2 is 20% and 1 is 100%.\n\nExamples:\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --tracker copilot-personal --tracker copilot-work --any\n  yaait --format json check --min-remaining 10%"
     )]
     Check(CheckArgs),
+    /// Show recorded usage history, newest first
+    #[command(
+        after_help = "Every report fetched from a provider is recorded, and every failed fetch with\nits error code. Cached reports are not recorded again. yaait remove deletes a\ntracker's history. The database is history.sqlite3 in the data directory\nshown by yaait debug.\n\n--since and --until take a duration before now, such as 30m, 24h, or 7d, or an\nRFC 3339 timestamp such as 2026-12-01T00:00:00Z.\n\nExamples:\n  yaait history --tracker claude-work --since 24h\n  yaait history --metric five-hour --details\n  yaait --format json history --since 2026-12-01T00:00:00Z --limit 100"
+    )]
+    History(HistoryArgs),
     /// Update yaait to the latest stable release or a specific version
     Update(UpdateArgs),
-    /// Show application data and cache directories
+    /// Show application data and cache directories and the history file
     Debug,
 }
 
@@ -92,6 +98,7 @@ struct UpdateArgs {
 struct DebugData {
     app_dir: std::path::PathBuf,
     cache_dir: std::path::PathBuf,
+    history_file: std::path::PathBuf,
 }
 
 #[derive(Args)]
@@ -190,6 +197,37 @@ struct CheckArgs {
     max_age: Option<chrono::Duration>,
 }
 
+#[derive(Args)]
+struct HistoryArgs {
+    /// Show a specific tracker's history; repeat to select multiple trackers
+    #[arg(long = "tracker")]
+    trackers: Vec<String>,
+    /// Show only this metric, such as five-hour; repeat to select multiple
+    /// metrics. Named metrics are shown even when they are not primary
+    #[arg(long = "metric", value_name = "METRIC_ID")]
+    metrics: Vec<String>,
+    /// Oldest entries to show: a duration before now, such as 30m, 24h, or
+    /// 7d, or an RFC 3339 timestamp
+    #[arg(long, value_name = "WHEN", default_value = "7d", value_parser = yaait::parse_time_bound)]
+    since: TimeBound,
+    /// Newest entries to show, in the same form as --since [default: now]
+    #[arg(long, value_name = "WHEN", value_parser = yaait::parse_time_bound)]
+    until: Option<TimeBound>,
+    /// Most observations to show, and separately the most failed fetches
+    #[arg(long, value_name = "N", default_value_t = yaait::DEFAULT_HISTORY_LIMIT, value_parser = parse_limit)]
+    limit: usize,
+    /// Include every metric instead of only primary budget metrics
+    #[arg(long)]
+    details: bool,
+}
+
+fn parse_limit(raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .ok()
+        .filter(|limit| (1..=1_000_000).contains(limit))
+        .ok_or_else(|| "use a whole number from 1 to 1000000".to_owned())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut args: Vec<_> = std::env::args_os().collect();
@@ -233,7 +271,8 @@ async fn main() -> ExitCode {
     let pretty = cli.pretty;
     let command_name = canonical_name(&cli.command);
     let options = human::Options {
-        details: matches!(&cli.command, Command::Usage(args) if args.details),
+        details: matches!(&cli.command, Command::Usage(args) if args.details)
+            || matches!(&cli.command, Command::History(args) if args.details),
     };
     let result = run(cli).await;
     let envelope = match result {
@@ -255,6 +294,7 @@ async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
         return Ok(Envelope::success(
             "debug",
             DebugData {
+                history_file: paths.history_file(),
                 app_dir: paths.data_root,
                 cache_dir: paths.cache_root,
             },
@@ -389,6 +429,22 @@ async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
                 )
                 .await?;
             Ok(Envelope::check(result.data, result.warnings, result.errors))
+        }
+        Command::History(args) => {
+            let trackers = args
+                .trackers
+                .iter()
+                .map(|value| TrackerId::from_str(value))
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = app.history(HistoryRequest {
+                trackers,
+                metrics: args.metrics,
+                details: args.details,
+                since: args.since,
+                until: args.until,
+                limit: args.limit,
+            })?;
+            Ok(envelope("history", result))
         }
         Command::Update(_) => unreachable!("update returns before application initialization"),
         Command::Debug => unreachable!("debug returns before application initialization"),
@@ -621,6 +677,7 @@ fn canonical_name(command: &Command) -> &'static str {
         Command::Remove(_) => "remove",
         Command::Usage(_) => "usage",
         Command::Check(_) => "check",
+        Command::History(_) => "history",
         Command::Update(_) => "update",
         Command::Debug => "debug",
     }

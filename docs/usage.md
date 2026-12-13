@@ -345,6 +345,154 @@ the report even when the check fails. Add this to `.claude/settings.json`:
 }
 ```
 
+## History
+
+Every time yaait fetches a report from a provider, it records the report in a
+history database, and every time a fetch fails, it records the error code. Use
+the history to see how usage changed over time:
+
+```sh
+yaait history                                    # The past 7 days, newest first
+yaait history --tracker claude-work --since 24h  # One tracker, past day
+yaait history --metric five-hour                 # One metric of every tracker
+yaait history --details                          # Every metric, not only primary ones
+yaait --format json history --since 2026-12-01T00:00:00Z --until 2026-12-08T00:00:00Z
+```
+
+What gets recorded:
+
+- Reports fetched by `usage` and `check`, and the report `add` and `setup`
+  fetch to check new credentials, with every metric, including detail metrics.
+- Failed fetches, including timeouts and responses yaait rejects as invalid,
+  with their error code only. Error messages and credentials are never stored.
+- Reports served from the cache aren't recorded again, and neither are stale
+  fallback reports. A report is recorded once, when it is fetched.
+
+Recording is a side effect. If the history can't be written, for example
+because the disk is full, the command still succeeds and reports a
+`history_unavailable` warning. `yaait history` itself fails with
+`history_unavailable` when it can't read the database.
+
+Options:
+
+- `--tracker ID` selects trackers; repeat it for several. Without it, every
+  configured tracker is included, enabled or not.
+- `--metric ID` selects metrics; repeat it for several. Observations without
+  any of them are left out. Named metrics are shown even when they aren't
+  primary.
+- `--since WHEN` and `--until WHEN` take a duration before now, such as `30m`,
+  `24h`, or `7d`, or an RFC 3339 timestamp. `--since` defaults to `7d` and
+  `--until` to now.
+- `--limit N` returns at most `N` observations, 1000 by default, and at most
+  `N` failures, newest first.
+- `--details` includes every metric. Without it, only primary metrics are
+  shown, as in `yaait usage`.
+
+Human output has one line per observation and metric, and one per failed
+fetch:
+
+```text
+2026-12-13 12:05:00Z  claude-work      fetch failed: timeout
+2026-12-13 12:00:00Z  claude-work      five-hour  used 42 of 100 percent
+2026-12-13 12:00:00Z  claude-personal  five-hour  used 7 of 100 percent
+2026-12-13 11:55:00Z  claude-work      five-hour  used 40 of 100 percent
+```
+
+The JSON response uses the standard envelope with `"command": "history"`.
+Unknown amounts are `null`, never `0`:
+
+```json
+{
+  "schema_version": 2,
+  "command": "history",
+  "ok": true,
+  "partial": false,
+  "data": {
+    "observations": [
+      {
+        "tracker_id": "claude-work",
+        "provider": "claude-code",
+        "tracker_generation": "2026-12-01T09:00:00Z",
+        "observed_at": "2026-12-13T12:00:00Z",
+        "identity": {"plan": "max"},
+        "metrics": [
+          {
+            "id": "five-hour",
+            "kind": "quota",
+            "tier": "primary",
+            "unit": "percent",
+            "used": 42.0,
+            "remaining": 58.0,
+            "limit": 100.0,
+            "value": null,
+            "period": "5h",
+            "resets_at": "2026-12-13T15:00:00Z"
+          }
+        ]
+      }
+    ],
+    "failures": [
+      {
+        "tracker_id": "claude-work",
+        "provider": "claude-code",
+        "attempted_at": "2026-12-13T12:05:00Z",
+        "code": "timeout"
+      }
+    ]
+  },
+  "warnings": [],
+  "errors": []
+}
+```
+
+`tracker_generation` is when the tracker was last added, set up, enabled, or
+disabled before the fetch, so reports from before a tracker was reconfigured,
+for example for another account, can be told apart.
+
+### Storage
+
+The history is a SQLite database, `history.sqlite3`, in the data directory.
+`yaait debug` prints its path as `history_file`. By default it is:
+
+- Linux: `$XDG_DATA_HOME/yaait/history.sqlite3`, or
+  `~/.local/share/yaait/history.sqlite3`
+- macOS: `~/Library/Application Support/yaait/history.sqlite3`
+- Windows: `%APPDATA%\yaait\data\history.sqlite3`
+
+The file is readable only by its owner. yaait doesn't prune it. Each fetch
+adds roughly 200 bytes plus 150 bytes per metric, so a tracker with four
+metrics fetched every five minutes around the clock grows it by about 80 MB a
+year. `yaait remove` deletes the tracker's history. To start over, delete the
+file.
+
+You can query the database with `sqlite3` or any SQLite client. The schema
+version is in `PRAGMA user_version`; newer yaait versions only add to it. All
+timestamps are RFC 3339 UTC text with microseconds, such as
+`2026-12-13T12:00:00.000000Z`, so they sort as text. Unknown values are `NULL`.
+
+- `observations`: one row per fetched report. `id`, `tracker_id`,
+  `provider_id`, `tracker_generation`, `observed_at` (when the provider was
+  queried), `recorded_at`, `identity_account`, `identity_organization`,
+  `identity_plan`, `accepts_requests` (`1`, `0`, or `NULL`), and `attributes`
+  (JSON). A tracker has at most one observation per `observed_at`.
+- `metric_samples`: one row per metric of an observation. `observation_id`,
+  `metric_id`, `label`, `kind`, `tier`, `unit`, `used`, `remaining`,
+  `limit_value`, `value`, `period`, `resets_at`, `fallback` (`1` or `0`), and
+  `attributes` (JSON).
+- `fetch_failures`: one row per failed fetch. `id`, `tracker_id`,
+  `provider_id`, `attempted_at`, and `error_code`.
+
+For example, the five-hour usage of one tracker over the past day:
+
+```sh
+sqlite3 "$(yaait --format json debug | jq -r .data.history_file)" "
+  SELECT o.observed_at, s.used, s.limit_value
+  FROM observations o JOIN metric_samples s ON s.observation_id = o.id
+  WHERE o.tracker_id = 'claude-work' AND s.metric_id = 'five-hour'
+    AND o.observed_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
+  ORDER BY o.observed_at"
+```
+
 ## Automated setup
 
 Pass a JSON object through stdin to add a tracker without interactive prompts:
@@ -356,4 +504,5 @@ printf '%s' '{"token":"…"}' | yaait add \
 
 See each provider guide for its input fields. The `providers describe` command
 also lists them. Tracker settings and credentials live in platform data
-directories. Run `yaait debug` to see the data and cache paths.
+directories. Run `yaait debug` to see the data and cache paths and the
+[history](#history) file.
