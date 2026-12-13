@@ -18,6 +18,7 @@ pub fn render(envelope: &Envelope) -> Rendered {
                 rendered
             }
         }
+        "check" => render_check(&envelope.data),
         "list" => render_tracker_list(&envelope.data),
         "show" => render_tracker_detail(&envelope.data),
         "add" => confirmation("added tracker", &envelope.data),
@@ -76,6 +77,96 @@ fn render_usage(data: &Value) -> String {
         }
     }
     out
+}
+
+fn render_check(data: &Value) -> String {
+    let mut out = String::new();
+    let Some(trackers) = data.get("trackers").and_then(Value::as_array) else {
+        return out;
+    };
+    for tracker in trackers {
+        let id = text(tracker, "id").unwrap_or("unknown");
+        let passed = tracker.get("passed").and_then(Value::as_bool) == Some(true);
+        let verdict = if passed { "pass" } else { "fail" };
+        push_line(
+            &mut out,
+            0,
+            &format!("{verdict}  {id} ({})", check_note(tracker, data)),
+        );
+    }
+    let passing = trackers
+        .iter()
+        .filter(|tracker| tracker.get("passed").and_then(Value::as_bool) == Some(true))
+        .count();
+    let overall = if data.get("passed").and_then(Value::as_bool) == Some(true) {
+        "passed"
+    } else {
+        "failed"
+    };
+    let required = match text(data, "mode") {
+        Some("any") => "at least one required",
+        _ => "all required",
+    };
+    push_line(
+        &mut out,
+        0,
+        &format!(
+            "check {overall}: {passing} of {} trackers pass, {required}",
+            trackers.len()
+        ),
+    );
+    out
+}
+
+/// Why a tracker passed or failed the check, in a few words.
+fn check_note(tracker: &Value, data: &Value) -> String {
+    let assessment = tracker.get("assessment").unwrap_or(&Value::Null);
+    let status = text(assessment, "status").unwrap_or("unknown");
+    let ratio = number(assessment, "remaining_ratio");
+    let with_ratio = |status: &str| match ratio {
+        Some(ratio) => format!("{status}, {} left", fmt_floor_percent(ratio)),
+        None => status.to_owned(),
+    };
+    let threshold = number(data, "min_remaining")
+        .map(fmt_threshold)
+        .unwrap_or_default();
+    match text(tracker, "reason") {
+        None if status == "unknown" => "unknown budget, allowed".into(),
+        None => with_ratio(status),
+        Some("exhausted") => match text(assessment, "available_again_at") {
+            Some(again) => {
+                let mut note = format!("exhausted until {}", fmt_timestamp(again));
+                if let Some(relative) = text(tracker, "observed_at")
+                    .and_then(|observed_at| relative_timestamp(again, observed_at))
+                {
+                    note.push_str(&format!(", {relative}"));
+                }
+                note
+            }
+            None => "exhausted".into(),
+        },
+        Some("unknown") => "unknown budget".into(),
+        Some("ratio_unknown") => "balance has no ratio for --min-remaining".into(),
+        Some("below_threshold") => format!("{}, below {threshold}", with_ratio(status)),
+        Some("error") => "error, see stderr".into(),
+        Some(other) => other.to_owned(),
+    }
+}
+
+/// A remaining ratio as a whole percentage, rounded down so headroom is never
+/// overstated. The ratio is rounded to hundredths of a percent first, so
+/// float noise such as 0.29 * 100 = 28.999… does not lose a point.
+fn fmt_floor_percent(ratio: f64) -> String {
+    let percent = ((ratio * 10_000.0).round() / 100.0).clamp(0.0, 100.0);
+    if percent > 0.0 && percent < 1.0 {
+        return "<1%".into();
+    }
+    format!("{}%", percent.floor() as u32)
+}
+
+fn fmt_threshold(ratio: f64) -> String {
+    let percent = format!("{:.2}", ratio * 100.0);
+    format!("{}%", percent.trim_end_matches('0').trim_end_matches('.'))
 }
 
 /// The tracker ID, annotated with its assessment when it needs attention.
@@ -776,5 +867,46 @@ mod tests {
         assert_eq!(fmt_number(152334.0), "152,334");
         assert_eq!(fmt_number(32.4), "32.4");
         assert_eq!(fmt_number(0.5), "0.5");
+    }
+
+    #[test]
+    fn check_lines_explain_each_verdict() {
+        let data = json!({
+            "passed": false,
+            "mode": "all",
+            "min_remaining": 0.3,
+            "trackers": [
+                {"id": "claude-work", "passed": true, "reason": null,
+                 "observed_at": "2026-09-15T09:00:00Z",
+                 "assessment": {"status": "available", "remaining_ratio": 0.64}},
+                {"id": "codex-work", "passed": false, "reason": "below_threshold",
+                 "observed_at": "2026-09-15T09:00:00Z",
+                 "assessment": {"status": "available", "remaining_ratio": 0.29}},
+                {"id": "copilot-work", "passed": false, "reason": "exhausted",
+                 "observed_at": "2026-09-15T09:00:00Z",
+                 "assessment": {"status": "exhausted", "remaining_ratio": 0.0,
+                                "available_again_at": "2026-09-15T11:30:00Z"}},
+                {"id": "litellm-work", "passed": false, "reason": "error",
+                 "observed_at": null, "assessment": null}
+            ]
+        });
+        assert_eq!(
+            render(&envelope("check", data)).stdout,
+            "pass  claude-work (available, 64% left)\n\
+             fail  codex-work (available, 29% left, below 30%)\n\
+             fail  copilot-work (exhausted until 2026-09-15 11:30:00Z, in 2 hours, 30 minutes)\n\
+             fail  litellm-work (error, see stderr)\n\
+             check failed: 1 of 4 trackers pass, all required"
+        );
+    }
+
+    #[test]
+    fn check_percentages_round_down_without_float_noise() {
+        assert_eq!(fmt_floor_percent(0.29), "29%");
+        assert_eq!(fmt_floor_percent(0.57), "57%");
+        assert_eq!(fmt_floor_percent(0.6499), "64%");
+        assert_eq!(fmt_floor_percent(0.004), "<1%");
+        assert_eq!(fmt_threshold(0.125), "12.5%");
+        assert_eq!(fmt_threshold(0.2), "20%");
     }
 }

@@ -38,6 +38,17 @@ trackers next to their ID, and JSON reports include it under `assessment`.
 See the [usage guide](https://felixscherz.github.io/yaait/usage/#assessment)
 for the rules.
 
+`yaait check` turns assessments into an exit status for scripts and hooks: `0`
+when the selected trackers have budget left, `3` when they don't, and `1` on
+errors. Add `--min-remaining 20%` to require headroom and `--any` to accept
+any one tracker:
+
+```sh
+yaait check --tracker claude-work --min-remaining 20%
+```
+
+See [Checking budgets](https://felixscherz.github.io/yaait/usage/#checking-budgets).
+
 ## Supported providers
 
 | Provider | Reports | Setup guide |

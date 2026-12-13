@@ -756,3 +756,415 @@ fn litellm_setup_accepts_a_key_whose_budget_is_exceeded() {
         .unwrap();
     assert_eq!(active["metrics"][0]["remaining"], 8.0);
 }
+
+/// Registers an enabled tracker with a token under the isolated home.
+#[cfg(unix)]
+fn register_tracker(
+    home: &std::path::Path,
+    id: &str,
+    provider: &str,
+    token: &str,
+    settings: Value,
+) {
+    use chrono::Utc;
+    use yaait::{FileRegistry, Secret, TrackerManifest};
+
+    let tracker = TrackerManifest {
+        schema_version: 1,
+        id: id.parse().unwrap(),
+        provider: provider.parse().unwrap(),
+        name: id.into(),
+        description: None,
+        enabled: true,
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+        settings: settings.as_object().unwrap().clone(),
+        extensions: Default::default(),
+    };
+    FileRegistry::new(isolated_paths(home))
+        .add(&tracker, &[("token".into(), Secret::new(token))].into())
+        .unwrap();
+}
+
+/// Mocks LiteLLM keys: `sk-active` has $8 of $10 left, `sk-exhausted` is
+/// over budget, and `sk-broken` fails with a server error.
+#[cfg(unix)]
+fn litellm_check_server() -> httpmock::MockServer {
+    use httpmock::{Method::GET, MockServer};
+
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET)
+            .path("/key/info")
+            .header("authorization", "Bearer sk-active");
+        then.status(200)
+            .json_body(serde_json::json!({"info": {"spend": 2.0, "max_budget": 10.0}}));
+    });
+    server.mock(|when, then| {
+        when.method(GET)
+            .path("/key/info")
+            .header("authorization", "Bearer sk-exhausted");
+        then.status(422).json_body(serde_json::json!({"error": {
+            "type": "budget_exceeded",
+            "message": "Budget has been exceeded! Current cost: 41.5, Max budget: 40.0"
+        }}));
+    });
+    server.mock(|when, then| {
+        when.method(GET)
+            .path("/key/info")
+            .header("authorization", "Bearer sk-broken");
+        then.status(500).body("internal error");
+    });
+    server.mock(|when, then| {
+        when.method(GET).path("/user/daily/activity/aggregated");
+        then.status(200)
+            .json_body(serde_json::json!({"metadata": {"total_spend": 2.0}}));
+    });
+    server
+}
+
+/// Adds LiteLLM trackers whose tokens select a mocked response.
+#[cfg(unix)]
+fn add_litellm_trackers(
+    home: &std::path::Path,
+    server: &httpmock::MockServer,
+    trackers: &[(&str, &str)],
+) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    for (id, token) in trackers {
+        let mut child = yaait_in(home)
+            .args(["--format", "json", "add", "--provider", "litellm"])
+            .args(["--input", "-", id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::json!({"base_url": server.base_url(), "token": token});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+/// Runs `yaait check` in JSON and human form and returns both outputs. Both
+/// runs must exit with `code`.
+#[cfg(unix)]
+fn run_check(home: &std::path::Path, args: &[&str], code: i32) -> (Value, String, String) {
+    let output = yaait_in(home)
+        .args(["--format", "json", "check"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["schema_version"], 2);
+    assert_eq!(response["command"], "check");
+    assert_eq!(response["partial"], false);
+    let human = yaait_in(home).arg("check").args(args).output().unwrap();
+    assert_eq!(human.status.code(), Some(code), "{args:?}");
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    for text in [&stdout, &stderr, &response.to_string()] {
+        assert!(!text.contains("sk-"), "credential leaked: {text}");
+    }
+    (response, stdout, stderr)
+}
+
+#[cfg(unix)]
+fn check_entry<'a>(response: &'a Value, id: &str) -> &'a Value {
+    response["data"]["trackers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tracker| tracker["id"] == id)
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn check_requires_every_tracker_or_any_with_two_trackers_of_one_provider() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[
+            ("litellm-active", "sk-active"),
+            ("litellm-exhausted", "sk-exhausted"),
+        ],
+    );
+
+    let (response, stdout, stderr) = run_check(home.path(), &["--refresh"], 3);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["errors"], serde_json::json!([]));
+    let data = &response["data"];
+    assert_eq!(data["passed"], false);
+    assert_eq!(data["mode"], "all");
+    assert_eq!(data["min_remaining"], Value::Null);
+    assert_eq!(data["trackers"].as_array().unwrap().len(), 2);
+    let active = check_entry(&response, "litellm-active");
+    assert_eq!(active["provider"], "litellm");
+    assert_eq!(active["passed"], true);
+    assert_eq!(active["reason"], Value::Null);
+    assert_eq!(active["assessment"]["status"], "available");
+    assert_eq!(active["assessment"]["remaining_ratio"], 0.8);
+    assert!(active["observed_at"].is_string());
+    let exhausted = check_entry(&response, "litellm-exhausted");
+    assert_eq!(exhausted["passed"], false);
+    assert_eq!(exhausted["reason"], "exhausted");
+    assert_eq!(exhausted["assessment"]["status"], "exhausted");
+    assert_eq!(
+        stdout,
+        "pass  litellm-active (available, 80% left)\n\
+         fail  litellm-exhausted (exhausted)\n\
+         check failed: 1 of 2 trackers pass, all required\n"
+    );
+    assert!(stderr.is_empty());
+
+    let (response, stdout, _) = run_check(home.path(), &["--any"], 0);
+    assert_eq!(response["ok"], true);
+    assert_eq!(response["data"]["passed"], true);
+    assert_eq!(response["data"]["mode"], "any");
+    assert!(stdout.ends_with("check passed: 1 of 2 trackers pass, at least one required\n"));
+
+    let (response, stdout, _) = run_check(home.path(), &["--tracker", "litellm-active"], 0);
+    assert_eq!(response["data"]["trackers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        stdout,
+        "pass  litellm-active (available, 80% left)\n\
+         check passed: 1 of 1 trackers pass, all required\n"
+    );
+
+    for (threshold, code) in [("80%", 0), ("0.8", 0), ("90%", 3), ("0.85", 3)] {
+        let (response, stdout, _) = run_check(
+            home.path(),
+            &["--tracker", "litellm-active", "--min-remaining", threshold],
+            code,
+        );
+        let expected = threshold
+            .strip_suffix('%')
+            .map(|percent| percent.parse::<f64>().unwrap() / 100.0)
+            .unwrap_or_else(|| threshold.parse().unwrap());
+        assert_eq!(response["data"]["min_remaining"], expected);
+        let active = check_entry(&response, "litellm-active");
+        if code == 0 {
+            assert_eq!(active["reason"], Value::Null);
+        } else {
+            assert_eq!(active["reason"], "below_threshold");
+            assert!(
+                stdout.contains("fail  litellm-active (available, 80% left, below "),
+                "{stdout}"
+            );
+        }
+    }
+
+    // A threshold does not rescue an exhausted tracker under --any.
+    let (response, _, _) = run_check(home.path(), &["--any", "--min-remaining", "90%"], 3);
+    assert_eq!(response["data"]["passed"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_handles_balances_and_unknown_budgets() {
+    use chrono::Utc;
+    use serde_json::Map;
+    use yaait::{MetricKind, MetricTier, ReportCache, UsageMetric, UsageReport};
+
+    let home = tempfile::tempdir().unwrap();
+    let paths = isolated_paths(home.path());
+    for id in ["deepseek-balance", "deepseek-unknown"] {
+        register_tracker(
+            home.path(),
+            id,
+            "deepseek",
+            "sk-unused",
+            serde_json::json!({}),
+        );
+        let metrics = if id == "deepseek-balance" {
+            vec![UsageMetric {
+                id: "balance-usd".into(),
+                label: "Balance".into(),
+                kind: MetricKind::Balance,
+                tier: MetricTier::Primary,
+                fallback: false,
+                unit: "usd".into(),
+                used: None,
+                remaining: None,
+                limit: None,
+                value: Some(12.5),
+                period: None,
+                resets_at: None,
+                attributes: Map::new(),
+            }]
+        } else {
+            Vec::new()
+        };
+        // A fresh cached report stands in for the provider's response.
+        ReportCache::new(paths.tracker_cache(&id.parse().unwrap())).store(&UsageReport {
+            observed_at: Utc::now(),
+            accepts_requests: None,
+            identity: None,
+            metrics,
+            attributes: Map::new(),
+        });
+    }
+
+    let (response, stdout, _) = run_check(home.path(), &["--tracker", "deepseek-balance"], 0);
+    let balance = check_entry(&response, "deepseek-balance");
+    assert_eq!(balance["assessment"]["status"], "available");
+    assert_eq!(balance["assessment"]["remaining_ratio"], Value::Null);
+    assert!(
+        stdout.starts_with("pass  deepseek-balance (available)\n"),
+        "{stdout}"
+    );
+
+    let (response, stdout, _) = run_check(
+        home.path(),
+        &["--tracker", "deepseek-balance", "--min-remaining", "10%"],
+        3,
+    );
+    assert_eq!(
+        check_entry(&response, "deepseek-balance")["reason"],
+        "ratio_unknown"
+    );
+    assert!(
+        stdout.starts_with("fail  deepseek-balance (balance has no ratio for --min-remaining)\n"),
+        "{stdout}"
+    );
+
+    let (response, stdout, _) = run_check(home.path(), &["--tracker", "deepseek-unknown"], 3);
+    let unknown = check_entry(&response, "deepseek-unknown");
+    assert_eq!(unknown["reason"], "unknown");
+    assert_eq!(unknown["assessment"]["status"], "unknown");
+    assert!(
+        stdout.starts_with("fail  deepseek-unknown (unknown budget)\n"),
+        "{stdout}"
+    );
+
+    let (response, stdout, _) = run_check(
+        home.path(),
+        &["--tracker", "deepseek-unknown", "--allow-unknown"],
+        0,
+    );
+    assert_eq!(check_entry(&response, "deepseek-unknown")["passed"], true);
+    assert!(
+        stdout.starts_with("pass  deepseek-unknown (unknown budget, allowed)\n"),
+        "{stdout}"
+    );
+
+    // Both trackers, all required: the unknown one fails the check.
+    let (response, _, _) = run_check(home.path(), &[], 3);
+    assert_eq!(response["data"]["trackers"].as_array().unwrap().len(), 2);
+    run_check(home.path(), &["--allow-unknown"], 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_attributes_tracker_errors_and_exits_one_unless_it_passes() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(home.path(), &server, &[("litellm-active", "sk-active")]);
+    // Setup would reject the failing key, so register it directly.
+    register_tracker(
+        home.path(),
+        "litellm-broken",
+        "litellm",
+        "sk-broken",
+        serde_json::json!({"base_url": server.base_url(), "window": "30d"}),
+    );
+
+    let output = yaait_in(home.path())
+        .args(["--format", "json", "check", "--refresh"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["command"], "check");
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["partial"], false);
+    assert_eq!(response["data"]["passed"], false);
+    assert_eq!(response["errors"][0]["tracker_id"], "litellm-broken");
+    let broken = check_entry(&response, "litellm-broken");
+    assert_eq!(broken["passed"], false);
+    assert_eq!(broken["reason"], "error");
+    assert_eq!(broken["provider"], "litellm");
+    assert_eq!(broken["assessment"], Value::Null);
+    assert_eq!(broken["observed_at"], Value::Null);
+    assert_eq!(check_entry(&response, "litellm-active")["passed"], true);
+
+    let human = yaait_in(home.path()).arg("check").output().unwrap();
+    assert_eq!(human.status.code(), Some(1));
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        stdout.contains("fail  litellm-broken (error, see stderr)\n"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("litellm-broken"), "{stderr}");
+    assert!(!stderr.contains("sk-"), "{stderr}");
+
+    // Another tracker passing settles --any despite the error.
+    let output = yaait_in(home.path())
+        .args(["--format", "json", "check", "--any"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["data"]["passed"], true);
+    assert_eq!(response["errors"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn check_rejects_invalid_thresholds() {
+    for threshold in ["1.5", "-0.1", "150%", "abc", "20"] {
+        let output = yaait()
+            .args(["--format", "json", "check"])
+            .arg(format!("--min-remaining={threshold}"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{threshold}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["errors"][0]["code"], "invalid_input");
+        assert!(
+            response["errors"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--min-remaining"),
+            "{threshold}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn check_without_trackers_is_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let output = yaait_in(home.path())
+        .args(["--format", "json", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["command"], "check");
+    assert_eq!(response["errors"][0]["code"], "no_trackers");
+}

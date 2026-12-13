@@ -10,8 +10,9 @@ use dialoguer::Select;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use yaait::{
-    AddRequest, App, AppPaths, CachePolicy, FileRegistry, ProviderDescriptor, ProviderId,
-    SetupFieldKind, SetupInput, TrackerError, TrackerId, UsageOptions,
+    AddRequest, App, AppPaths, CachePolicy, CheckCriteria, CheckMode, FileRegistry,
+    ProviderDescriptor, ProviderId, SetupFieldKind, SetupInput, TrackerError, TrackerId,
+    UsageOptions,
     application::{RemovedData, ServiceResult},
     presentation::{Envelope, human},
     providers::{
@@ -25,7 +26,7 @@ use yaait::{
     name = "yaait",
     version,
     about = "Track AI usage and remaining budgets across providers and subscriptions",
-    after_help = "Getting started:\n  1. Discover providers:     yaait providers list\n  2. Inspect setup fields:   yaait providers describe github-copilot\n  3. Add a subscription:     yaait add --provider github-copilot copilot-personal\n  4. Check remaining usage:  yaait usage\n\nEach tracker represents one subscription or API account. Add another tracker\nwith a different ID for a work subscription or another account, even for the\nsame provider. Interactive setup prompts for the provider's credentials.\nFor automated setup, pass --input - to read a JSON object from stdin; use\nproviders describe <PROVIDER_ID> to discover the required fields.\n\nReporting:\n  yaait usage --tracker copilot-personal  Report one tracker\n  yaait usage --refresh                  Fetch fresh usage instead of cached data\n  yaait usage --details                  Include all available metrics\n  yaait --format json usage --details    Detailed structured output for agents\n\nRun yaait <COMMAND> --help for command options, or yaait providers --help\nfor provider discovery commands."
+    after_help = "Getting started:\n  1. Discover providers:     yaait providers list\n  2. Inspect setup fields:   yaait providers describe github-copilot\n  3. Add a subscription:     yaait add --provider github-copilot copilot-personal\n  4. Check remaining usage:  yaait usage\n\nEach tracker represents one subscription or API account. Add another tracker\nwith a different ID for a work subscription or another account, even for the\nsame provider. Interactive setup prompts for the provider's credentials.\nFor automated setup, pass --input - to read a JSON object from stdin; use\nproviders describe <PROVIDER_ID> to discover the required fields.\n\nReporting:\n  yaait usage --tracker copilot-personal  Report one tracker\n  yaait usage --refresh                  Fetch fresh usage instead of cached data\n  yaait usage --details                  Include all available metrics\n  yaait --format json usage --details    Detailed structured output for agents\n\nChecking budgets (exit 0 = pass, 3 = fail, 1 = error):\n  yaait check                            Every enabled tracker has budget left\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --any                      At least one tracker has budget left\n\nRun yaait <COMMAND> --help for command options, or yaait providers --help\nfor provider discovery commands."
 )]
 struct Cli {
     /// Output format for command results
@@ -67,6 +68,11 @@ enum Command {
     Remove(RemoveArgs),
     /// Report remaining budgets for enabled trackers
     Usage(UsageArgs),
+    /// Pass or fail depending on whether trackers have budget left
+    #[command(
+        after_help = "Exit status: 0 when the check passes, 3 when it fails and every selected\ntracker reported, and 1 on errors or when the check fails and a tracker\nfailed to report. A check that passes despite such errors exits 0.\n\nA tracker passes when its assessment is available or low and, with\n--min-remaining, its remaining ratio is at least the threshold. Exhausted\ntrackers fail. Unknown trackers fail unless --allow-unknown is given. With\n--min-remaining, trackers without a ratio, such as balances, fail.\n\nExamples:\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --tracker copilot-personal --tracker copilot-work --any\n  yaait --format json check --min-remaining 0.1"
+    )]
+    Check(CheckArgs),
     /// Update yaait to the latest stable release or a specific version
     Update(UpdateArgs),
     /// Show application data and cache directories
@@ -149,6 +155,25 @@ struct UsageArgs {
     /// Show only primary budget metrics
     #[arg(long, conflicts_with = "details")]
     primary: bool,
+    /// Bypass cached usage reports and query every selected tracker
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    /// Check a specific tracker; repeat to select multiple trackers
+    #[arg(long = "tracker")]
+    trackers: Vec<String>,
+    /// Smallest remaining share to pass, as a percentage (20%) or fraction (0.2)
+    #[arg(long, value_name = "VALUE", value_parser = yaait::parse_min_remaining)]
+    min_remaining: Option<f64>,
+    /// Pass when at least one selected tracker passes instead of all
+    #[arg(long)]
+    any: bool,
+    /// Let trackers whose budget is unknown pass
+    #[arg(long)]
+    allow_unknown: bool,
     /// Bypass cached usage reports and query every selected tracker
     #[arg(long)]
     refresh: bool,
@@ -317,18 +342,45 @@ async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
                     &filters,
                     UsageOptions {
                         details: args.details,
-                        cache: if args.refresh {
-                            CachePolicy::Refresh
-                        } else {
-                            CachePolicy::Cached
-                        },
+                        cache: cache_policy(args.refresh),
                     },
                 )
                 .await?;
             Ok(Envelope::usage(result.data, result.warnings, result.errors))
         }
+        Command::Check(args) => {
+            let filters = args
+                .trackers
+                .iter()
+                .map(|value| TrackerId::from_str(value))
+                .collect::<Result<Vec<_>, _>>()?;
+            let result = app
+                .check(
+                    &filters,
+                    cache_policy(args.refresh),
+                    CheckCriteria {
+                        mode: if args.any {
+                            CheckMode::Any
+                        } else {
+                            CheckMode::All
+                        },
+                        min_remaining: args.min_remaining,
+                        allow_unknown: args.allow_unknown,
+                    },
+                )
+                .await?;
+            Ok(Envelope::check(result.data, result.warnings, result.errors))
+        }
         Command::Update(_) => unreachable!("update returns before application initialization"),
         Command::Debug => unreachable!("debug returns before application initialization"),
+    }
+}
+
+fn cache_policy(refresh: bool) -> CachePolicy {
+    if refresh {
+        CachePolicy::Refresh
+    } else {
+        CachePolicy::Cached
     }
 }
 
@@ -549,6 +601,7 @@ fn canonical_name(command: &Command) -> &'static str {
         Command::Disable { .. } => "disable",
         Command::Remove(_) => "remove",
         Command::Usage(_) => "usage",
+        Command::Check(_) => "check",
         Command::Update(_) => "update",
         Command::Debug => "debug",
     }

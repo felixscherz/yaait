@@ -10,9 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    CachePolicy, MetricTier, ProviderDescriptor, ProviderId, ProviderSummary, SetupContext,
-    SetupInput, TrackerContext, TrackerDetail, TrackerError, TrackerId, TrackerManifest,
-    TrackerProvider, TrackerReport, TrackerSummary,
+    CachePolicy, CheckCriteria, CheckData, MetricTier, ProviderDescriptor, ProviderId,
+    ProviderSummary, SetupContext, SetupInput, TrackerContext, TrackerDetail, TrackerError,
+    TrackerId, TrackerManifest, TrackerProvider, TrackerReport, TrackerSummary, evaluate_check,
     infrastructure::{FileRegistry, WriterLock, build_http_client},
     validate_report, validate_setup_input,
 };
@@ -100,6 +100,13 @@ pub struct UsageData {
 #[derive(Clone, Debug, Serialize)]
 pub struct UsageResult {
     pub data: UsageData,
+    pub warnings: Vec<TrackerError>,
+    pub errors: Vec<TrackerError>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CheckResult {
+    pub data: CheckData,
     pub warnings: Vec<TrackerError>,
     pub errors: Vec<TrackerError>,
 }
@@ -404,6 +411,36 @@ impl App {
             data: UsageData { trackers: reports },
             warnings: discovery.warnings,
             errors,
+        })
+    }
+
+    /// Collects usage the same way as [`App::usage`], cache included, and
+    /// checks each selected tracker's assessment against `criteria`.
+    pub async fn check(
+        &self,
+        filters: &[TrackerId],
+        cache: CachePolicy,
+        criteria: CheckCriteria,
+    ) -> Result<CheckResult, TrackerError> {
+        let usage = self
+            .usage(
+                filters,
+                UsageOptions {
+                    details: false,
+                    cache,
+                },
+            )
+            .await?;
+        if usage.data.trackers.is_empty() && usage.errors.is_empty() {
+            return Err(TrackerError::new(
+                "no_trackers",
+                "no enabled trackers to check",
+            ));
+        }
+        Ok(CheckResult {
+            data: evaluate_check(&usage.data.trackers, &usage.errors, &criteria),
+            warnings: usage.warnings,
+            errors: usage.errors,
         })
     }
 

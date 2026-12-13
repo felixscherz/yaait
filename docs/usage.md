@@ -48,7 +48,8 @@ fetch time, including for cached results. Unknown budgets stay unknown.
 
 JSON output is one schema-versioned document. Human output goes to stdout;
 warnings and errors go to stderr. Exit statuses are `0` for success, `1` for
-failure, and `2` for partial usage results.
+failure, and `2` for partial usage results. `yaait check` also uses `3`; see
+[Checking budgets](#checking-budgets).
 
 ## Assessment
 
@@ -105,6 +106,157 @@ The rules:
   is skipped rather than treated as available, so the status rests on the
   primary metrics whose budget is known. When none is known, the tracker is
   `unknown`.
+
+## Checking budgets
+
+`yaait check` answers one question with its exit status: do the selected
+trackers have budget left? Scripts and hooks can use it without parsing JSON.
+
+```sh
+yaait check                                            # Every enabled tracker
+yaait check --tracker claude-work --min-remaining 20%  # One tracker, 20% left
+yaait check --tracker copilot-personal --tracker copilot-work --any
+yaait --format json check --min-remaining 0.1
+```
+
+It collects usage like `yaait usage`, including the five-minute cache, so
+`--refresh` fetches fresh data.
+
+A tracker passes when its [assessment](#assessment) is `available` or `low`.
+Other trackers fail with a reason:
+
+| Reason | Meaning |
+| --- | --- |
+| `exhausted` | The tracker has no budget left. |
+| `unknown` | The budget is unknown. Pass `--allow-unknown` to let these trackers pass. |
+| `below_threshold` | `remaining_ratio` is below `--min-remaining`. |
+| `ratio_unknown` | `--min-remaining` was given, but the tracker has no ratio to compare, such as a balance without a limit. |
+| `error` | The tracker failed to report. Its error is reported as for `usage`. |
+
+`--min-remaining` takes a percentage, such as `20%`, or a fraction from 0 to 1,
+such as `0.2`. It compares against the assessment's `remaining_ratio`, which is
+rounded to four decimal places. Without `--min-remaining`, a `low` tracker
+still passes.
+
+By default every selected tracker must pass. With `--any`, one is enough.
+Without `--tracker`, every enabled tracker is checked; if there is none, the
+command fails with `no_trackers`.
+
+Exit statuses:
+
+- `0`: the check passed, even if another tracker failed to report.
+- `3`: the check failed and every selected tracker reported.
+- `1`: an error, such as an invalid argument or a disabled tracker, or the
+  check failed and a tracker failed to report. `check` never exits `2`.
+
+Human output has one line per tracker and the overall result on stdout:
+
+```text
+pass  claude-work (available, 64% left)
+fail  copilot-work (exhausted until 2026-10-01 00:00:00Z, in 15 days, 14 hours)
+fail  deepseek-work (balance has no ratio for --min-remaining)
+check failed: 1 of 3 trackers pass, all required
+```
+
+The JSON response uses the standard envelope with `"command": "check"`. Its
+`ok` field says whether every selected tracker reported, not whether the check
+passed; `data.passed` says that. Tracker errors are in `errors`, attributed to
+the tracker.
+
+```json
+{
+  "schema_version": 2,
+  "command": "check",
+  "ok": true,
+  "partial": false,
+  "data": {
+    "passed": false,
+    "mode": "all",
+    "min_remaining": 0.2,
+    "trackers": [
+      {
+        "id": "claude-work",
+        "provider": "claude-code",
+        "passed": true,
+        "reason": null,
+        "assessment": {
+          "status": "available",
+          "limiting_metric": "five-hour",
+          "remaining_ratio": 0.64,
+          "available_again_at": null,
+          "low_threshold": 0.2
+        },
+        "observed_at": "2026-09-15T09:12:00Z"
+      },
+      {
+        "id": "copilot-work",
+        "provider": "github-copilot",
+        "passed": false,
+        "reason": "exhausted",
+        "assessment": {
+          "status": "exhausted",
+          "limiting_metric": "premium-interactions",
+          "remaining_ratio": 0.0,
+          "available_again_at": "2026-10-01T00:00:00Z",
+          "low_threshold": 0.2
+        },
+        "observed_at": "2026-09-15T09:12:00Z"
+      }
+    ]
+  },
+  "warnings": [],
+  "errors": []
+}
+```
+
+A tracker that failed to report has `"reason": "error"` and `null` for
+`assessment` and `observed_at`.
+
+### In scripts and hooks
+
+Pick the first subscription with budget left:
+
+```sh
+for tracker in claude-work claude-personal; do
+  if yaait check --tracker "$tracker" --min-remaining 10% >/dev/null 2>&1; then
+    echo "using $tracker"
+    break
+  fi
+done
+```
+
+Tell "no budget" apart from "could not tell":
+
+```sh
+yaait check --tracker claude-work --min-remaining 20%
+case $? in
+  0) echo "enough budget" ;;
+  3) echo "budget low or exhausted" ;;
+  *) echo "could not check budget" ;;
+esac
+```
+
+A [Claude Code hook](https://docs.anthropic.com/en/docs/claude-code/hooks) can
+give each session the current budget. Claude Code adds the output of a
+`SessionStart` hook that exits `0` to the session's context, so `|| true` keeps
+the report even when the check fails. Add this to `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "yaait check --tracker claude-work --min-remaining 10% 2>&1 || true"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 ## Automated setup
 
