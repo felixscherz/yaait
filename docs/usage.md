@@ -143,11 +143,16 @@ that fail to report have no assessment; their error is reported instead.
   for example for an empty balance or a LiteLLM budget without a reset date.
 - `low_threshold` is the ratio below which a tracker is `low`.
 - `projected_exhaustion_at` is the earliest time any counted metric is
-  projected to run out, and `exhausts_before_reset` is `true` when any counted
-  quota is projected to run out before it resets, `false` when every counted
-  quota is known to last until its reset, and `null` otherwise. See
-  [Projections](#projections). They never change `status`, and `check`
-  ignores them.
+  projected to run out. Balances count together, as for `status`: they run
+  out when the last positive balance does, and an empty balance next to a
+  positive one doesn't count. If a positive balance has no run-out time, the
+  balances have none.
+- `exhausts_before_reset` is `true` when any counted quota is projected to run
+  out before it resets, `false` when every counted quota is known to last until
+  its reset, and `null` otherwise.
+
+Both come from [projections](#projections). They never change `status`, and
+`check` ignores them.
 
 The rules:
 
@@ -513,8 +518,11 @@ sqlite3 "$(yaait --format json debug | jq -r .data.history_file)" "
 
 ## Projections
 
-yaait projects when each budget runs out from the history it records. Every
-quota and balance in a `usage` report has a `projection`:
+yaait projects when each budget runs out from the history it records. In a
+`usage` report, every quota and balance whose current amount is known has a
+`projection`, except fallback metrics such as Claude Code extra usage or Codex
+credits. Spend counters, gauges, and quotas the provider marks `unlimited`
+have none:
 
 ```json
 "projection": {
@@ -550,8 +558,9 @@ quota and balance in a `usage` report has a `projection`:
 - `pace` compares the share of the limit used with the share of the window
   that has passed. `1.0` uses exactly the budget by the reset; `1.4` uses it
   40% faster and runs out early; `0.6` leaves some unused. It needs a limit, a
-  reset time, and a window length, and is `null` otherwise. Pace needs no
-  history, so it is shown with `insufficient_data` too.
+  reset time, and a window length, and is `null` otherwise, and also until 5%
+  of the window has passed, so a window that just reset doesn't show a huge
+  pace. Pace needs no history, so it is shown with `insufficient_data` too.
 
 How the rate is computed:
 
@@ -560,7 +569,9 @@ How the rate is computed:
   own history, even when several share a provider.
 - Only samples of the current window count: the same `resets_at`, give or take
   five minutes, and no reset in between. Usage that falls marks a reset, and a
-  balance that rises marks a top-up; samples before it are ignored.
+  balance that rises marks a top-up; samples before it are ignored. A change
+  smaller than 0.5% of the limit, or for a balance or a quota without a limit
+  0.5% of the earlier amount, is noise and doesn't mark either.
 - Only samples from the past 24 hours count, so a monthly budget reflects
   recent use rather than the month's average.
 - The rate is the change from the oldest to the newest sample, divided by the
@@ -574,10 +585,8 @@ only recorded when yaait fetches a report, so projections need `usage` or
 `check` to run regularly, for example every few minutes from a hook or a
 timer. Reports served from the cache add no samples.
 
-Fallback metrics, such as Claude Code extra usage or Codex credits, spend
-counters, and quotas without any known amount have no `projection`. When the
-history can't be read, no metric has one and `usage` warns
-`history_unavailable`.
+When the history can't be read, no metric has a `projection` and `usage`
+warns `history_unavailable`.
 
 The default human view adds a line to primary metrics whose projection is
 `ok`:
@@ -597,7 +606,8 @@ deepseek:
         runs out in ~9 days at current rate
 ```
 
-`--details` also shows projections without enough data, such as
+A metric that is already used up reads `exhausted` instead of a run-out
+time. `--details` also shows projections without enough data, such as
 `projection: insufficient data (1 sample)`.
 
 ## Automated setup

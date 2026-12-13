@@ -454,7 +454,19 @@ fn projection_line(metric: &Value, observed_at: Option<&str>, details: bool) -> 
             Some(approximate_in(at.signed_duration_since(observed)))
         });
     let idle = number(projection, "rate_per_hour") == Some(0.0);
-    let outcome = if metric.get("value").is_some() {
+    let used_up = match number(metric, "value") {
+        Some(value) => value <= 0.0,
+        None => number(metric, "remaining")
+            .or_else(|| {
+                number(metric, "limit")
+                    .zip(number(metric, "used"))
+                    .map(|(l, u)| l - u)
+            })
+            .is_some_and(|remaining| remaining <= 0.0),
+    };
+    let outcome = if used_up {
+        Some("exhausted".into())
+    } else if metric.get("value").is_some() {
         match runs_out {
             Some(when) => Some(format!("runs out {when} at current rate")),
             None if idle => Some("not decreasing".into()),
@@ -1317,17 +1329,25 @@ mod tests {
             projection_line(&no_reset, at, false).as_deref(),
             Some("runs out in ~40 minutes at current rate")
         );
-        let exhausted = quota(projection(
-            "ok",
-            json!({
-                "rate_per_hour": 2.0,
-                "projected_exhaustion_at": "2026-12-13T12:00:00Z",
-                "exhausts_before_reset": true
-            }),
-        ));
+        let exhausted = json!({"kind": "quota", "used": 100.0, "remaining": 0.0, "limit": 100.0,
+        "projection": projection("ok", json!({
+            "rate_per_hour": 2.0,
+            "projected_exhaustion_at": "2026-12-13T12:00:00Z",
+            "exhausts_before_reset": true,
+            "pace": 1.3
+        }))});
         assert_eq!(
             projection_line(&exhausted, at, false).as_deref(),
-            Some("runs out now, before reset")
+            Some("pace: 1.3x \u{2014} exhausted")
+        );
+        let empty_balance = json!({"kind": "balance", "value": 0.0,
+        "projection": projection("ok", json!({
+            "rate_per_hour": 1.0,
+            "projected_exhaustion_at": "2026-12-13T12:00:00Z"
+        }))});
+        assert_eq!(
+            projection_line(&empty_balance, at, false).as_deref(),
+            Some("exhausted")
         );
         let flat_balance = json!({"kind": "balance", "value": 3.0,
             "projection": projection("ok", json!({"rate_per_hour": 0.0}))});

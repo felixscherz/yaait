@@ -4,7 +4,7 @@
 //! newest usable sample of the metric's current window, and the run-out time
 //! assumes that rate holds. They never change a tracker's assessment status.
 
-use chrono::{DateTime, Duration, Months, Utc};
+use chrono::{DateTime, Duration, Months, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{MetricKind, MetricTier, UsageMetric};
@@ -23,6 +23,15 @@ pub const PROJECTION_MIN_SAMPLES: usize = 2;
 /// Providers that derive reset times from a relative countdown report them
 /// with a few seconds of jitter; real windows are hours apart.
 pub const RESET_TOLERANCE: Duration = Duration::minutes(5);
+
+/// The smallest share of a window that must have passed before pace is
+/// reported, so a window that just reset doesn't show a huge pace.
+pub const PACE_MIN_ELAPSED: f64 = 0.05;
+
+/// A fall in usage, or a rise in a balance, smaller than this share of the
+/// limit, or of the previous amount without a limit, is noise, not a reset
+/// or a top-up.
+pub const DECREASE_TOLERANCE: f64 = 0.005;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -142,6 +151,8 @@ pub fn project(
         MetricKind::Balance if metric.value.is_some() => Level::NegativeValue,
         _ => return None,
     };
+    // Generations compare at the microseconds the history stores.
+    let generation = generation.trunc_subsecs(6);
     let current = ProjectionSample::from_metric(metric, observed_at, Some(generation));
     let current_level = level.of(&current)?;
 
@@ -157,14 +168,21 @@ pub fn project(
     let mut sample_count = 1;
     let mut next_level = current_level;
     for sample in earlier {
-        if sample.generation != Some(generation) || !same_window(sample, &current) {
+        if sample.generation.map(|at| at.trunc_subsecs(6)) != Some(generation)
+            || !same_window(sample, &current)
+        {
             break;
         }
         let Some(sample_level) = level.of(sample) else {
             break;
         };
-        // Consumption that falls going forward is a reset or a top-up.
-        if sample_level > next_level {
+        // Consumption that falls going forward is a reset or a top-up,
+        // unless the fall is too small to be more than noise.
+        let scale = match metric.kind {
+            MetricKind::Quota => metric.limit.unwrap_or(sample_level.abs()),
+            _ => sample_level.abs(),
+        };
+        if sample_level > next_level + DECREASE_TOLERANCE * scale {
             break;
         }
         oldest = (sample.observed_at, sample_level);
@@ -267,7 +285,9 @@ fn pace(metric: &UsageMetric, observed_at: DateTime<Utc>) -> (Option<DateTime<Ut
             .map(|(limit, remaining)| limit - remaining)
     });
     let pace = match (used, metric.limit) {
-        (Some(used), Some(limit)) if limit > 0.0 && elapsed > 0.0 && elapsed <= length => {
+        (Some(used), Some(limit))
+            if limit > 0.0 && elapsed >= PACE_MIN_ELAPSED * length && elapsed <= length =>
+        {
             let pace = (used / limit) / (elapsed / length);
             Some((pace * 10_000.0).round() / 10_000.0)
         }
@@ -309,6 +329,11 @@ pub fn window_start(period: &str, resets_at: DateTime<Utc>) -> Option<DateTime<U
 /// The earliest projected run-out among `metrics` that decide the tracker's
 /// assessment, and whether any of them runs out before its reset.
 ///
+/// Balances count as a group, as in the assessment: the group runs out when
+/// the last positive balance does, and has no run-out when any positive
+/// balance has none. Only when every balance is empty does an empty balance
+/// count.
+///
 /// `exhausts_before_reset` is `true` when any counted quota is projected to
 /// run out before its reset, `false` when every counted quota is known not to,
 /// and `null` otherwise.
@@ -319,24 +344,45 @@ pub fn summarize_projections<'a>(
     let mut any_true = false;
     let mut all_false = true;
     let mut any_quota = false;
+    let mut balances: Vec<(f64, Option<DateTime<Utc>>)> = Vec::new();
     for (metric, projection) in metrics {
-        if metric.tier != MetricTier::Primary
-            || metric.fallback
-            || !matches!(metric.kind, MetricKind::Quota | MetricKind::Balance)
-        {
+        if metric.tier != MetricTier::Primary || metric.fallback {
             continue;
         }
-        if let Some(at) = projection.and_then(|p| p.projected_exhaustion_at) {
-            earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
-        }
-        if metric.kind == MetricKind::Quota {
-            any_quota = true;
-            match projection.and_then(|p| p.exhausts_before_reset) {
-                Some(true) => any_true = true,
-                Some(false) => {}
-                None => all_false = false,
+        let exhausts_at = projection.and_then(|p| p.projected_exhaustion_at);
+        match metric.kind {
+            MetricKind::Quota => {
+                if let Some(at) = exhausts_at {
+                    earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
+                }
+                any_quota = true;
+                match projection.and_then(|p| p.exhausts_before_reset) {
+                    Some(true) => any_true = true,
+                    Some(false) => {}
+                    None => all_false = false,
+                }
             }
+            MetricKind::Balance => {
+                if let Some(value) = metric.value {
+                    balances.push((value, exhausts_at));
+                }
+            }
+            MetricKind::Counter | MetricKind::Gauge => {}
         }
+    }
+    let positive: Vec<_> = balances.iter().filter(|(value, _)| *value > 0.0).collect();
+    let group = if positive.is_empty() {
+        balances.iter().collect()
+    } else {
+        positive
+    };
+    let balances_run_out = if group.iter().all(|(_, at)| at.is_some()) {
+        group.iter().filter_map(|(_, at)| *at).max()
+    } else {
+        None
+    };
+    if let Some(at) = balances_run_out {
+        earliest = Some(earliest.map_or(at, |earliest| earliest.min(at)));
     }
     let exhausts = if any_true {
         Some(true)
@@ -827,5 +873,121 @@ mod tests {
                 "pace": null
             })
         );
+    }
+
+    #[test]
+    fn balances_run_out_with_the_last_positive_balance() {
+        let ok = |exhausts_at: Option<&str>| Projection {
+            status: ProjectionStatus::Ok,
+            sample_count: 2,
+            sampled_from: None,
+            rate_per_hour: Some(1.0),
+            projected_exhaustion_at: exhausts_at.map(at),
+            exhausts_before_reset: None,
+            window_started_at: None,
+            pace: None,
+        };
+        // DeepSeek-like: an empty USD balance next to CNY 50.
+        let usd = UsageMetric {
+            id: "balance-usd".into(),
+            ..balance(0.0)
+        };
+        let cny = UsageMetric {
+            id: "balance-cny".into(),
+            unit: "cny".into(),
+            ..balance(50.0)
+        };
+        let empty = ok(Some(NOW));
+        let draining = ok(Some("2026-12-15T12:00:00Z"));
+        assert_eq!(
+            summarize_projections([(&usd, Some(&empty)), (&cny, Some(&draining))]),
+            (Some(at("2026-12-15T12:00:00Z")), None)
+        );
+        // A positive balance that isn't falling keeps the tracker going.
+        let flat = ok(None);
+        assert_eq!(
+            summarize_projections([(&usd, Some(&empty)), (&cny, Some(&flat))]),
+            (None, None)
+        );
+        // The latest of several positive balances.
+        let more = UsageMetric {
+            id: "balance-eur".into(),
+            ..balance(5.0)
+        };
+        let soon = ok(Some("2026-12-13T14:00:00Z"));
+        assert_eq!(
+            summarize_projections([(&more, Some(&soon)), (&cny, Some(&draining))]),
+            (Some(at("2026-12-15T12:00:00Z")), None)
+        );
+        // Only when every balance is empty does an empty one count.
+        assert_eq!(
+            summarize_projections([(&usd, Some(&empty))]),
+            (Some(at(NOW)), None)
+        );
+    }
+
+    #[test]
+    fn pace_waits_until_some_of_the_window_has_passed() {
+        // 14 of 300 minutes (4.7%) after the reset: no pace yet.
+        let early = percent(2.0, Some("2026-12-13T16:46:00Z"), Some("5h"));
+        let projection = project_now(&early, &[]);
+        assert_eq!(
+            projection.window_started_at,
+            Some(at("2026-12-13T11:46:00Z"))
+        );
+        assert_eq!(projection.pace, None);
+        // 15 of 300 minutes (5%): pace.
+        let started = percent(2.0, Some("2026-12-13T16:45:00Z"), Some("5h"));
+        assert_eq!(project_now(&started, &[]).pace, Some(0.4));
+    }
+
+    #[test]
+    fn small_decreases_are_noise_and_larger_ones_resets() {
+        // Usage reported 0.4 points lower: noise within 0.5% of the limit.
+        let history = [
+            sample(&percent(20.0, RESET, None), "2026-12-13T10:00:00Z"),
+            sample(&percent(30.4, RESET, None), "2026-12-13T11:00:00Z"),
+        ];
+        let projection = project_now(&percent(30.0, RESET, None), &history);
+        assert_eq!(projection.sample_count, 3);
+        assert_eq!(projection.rate_per_hour, Some(5.0));
+        // 0.6 points lower is a reset.
+        let history = [
+            sample(&percent(20.0, RESET, None), "2026-12-13T10:00:00Z"),
+            sample(&percent(30.6, RESET, None), "2026-12-13T11:00:00Z"),
+        ];
+        let projection = project_now(&percent(30.0, RESET, None), &history);
+        assert_eq!(projection.sample_count, 1);
+
+        // Balances compare with the previous amount: 0.2 on 50 is noise...
+        let history = [
+            sample(&balance(52.0), "2026-12-13T10:00:00Z"),
+            sample(&balance(49.8), "2026-12-13T11:00:00Z"),
+        ];
+        let projection = project_now(&balance(50.0), &history);
+        assert_eq!(projection.sample_count, 3);
+        assert_eq!(projection.rate_per_hour, Some(1.0));
+        // ...but 0.3 is a top-up.
+        let history = [
+            sample(&balance(52.0), "2026-12-13T10:00:00Z"),
+            sample(&balance(49.7), "2026-12-13T11:00:00Z"),
+        ];
+        let projection = project_now(&balance(50.0), &history);
+        assert_eq!(projection.sample_count, 1);
+    }
+
+    #[test]
+    fn generations_compare_at_microseconds() {
+        let fine = at(GENERATION) + Duration::nanoseconds(789);
+        let history = [sample(&percent(20.0, RESET, None), "2026-12-13T11:00:00Z")];
+        let projection = project(
+            &percent(30.0, RESET, None),
+            at(NOW),
+            fine,
+            &history,
+            at(NOW),
+        )
+        .unwrap();
+        assert_eq!(projection.status, ProjectionStatus::Ok);
     }
 }

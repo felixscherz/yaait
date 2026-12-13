@@ -101,7 +101,7 @@ pub struct TrackerReport {
     pub metrics: Vec<ReportMetric>,
     pub attributes: Map<String, Value>,
     /// The tracker configuration the report was fetched with: the manifest's
-    /// `updated_at`.
+    /// `updated_at`, truncated to the microseconds the history stores.
     #[serde(skip)]
     pub generation: DateTime<Utc>,
 }
@@ -151,7 +151,9 @@ impl TrackerReport {
                 })
                 .collect(),
             attributes: report.attributes,
-            generation: tracker.updated_at,
+            // History stores generations to the microsecond; manifests may
+            // carry nanoseconds.
+            generation: chrono::SubsecRound::trunc_subsecs(tracker.updated_at, 6),
         }
     }
 

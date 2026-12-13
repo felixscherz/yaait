@@ -1610,10 +1610,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
         let provider = Arc::new(FakeProvider::default());
-        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::zero()));
+        // A clock with sub-microsecond digits, as on Linux, so tracker
+        // generations are finer than the microseconds history stores.
+        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::nanoseconds(789)));
         let app = app_with_offset(registry, provider.clone(), offset);
         for id in ["personal", "work"] {
             add_good(&app, id).await;
+            let manifest = app.registry.load_manifest(&id.parse().unwrap()).unwrap();
+            assert_ne!(manifest.updated_at.timestamp_subsec_nanos() % 1_000, 0);
         }
         // Personal burned 30 points in the past hour; work none.
         provider
