@@ -131,6 +131,9 @@ impl LiteLlmProvider {
         })
     }
 
+    /// Fetches the usage report. A budget that LiteLLM reports as exceeded is
+    /// a report with zero remaining, not an error. Key info is absent when the
+    /// key info endpoint itself was blocked by the exceeded budget.
     async fn fetch_report(
         &self,
         http: &reqwest::Client,
@@ -138,8 +141,30 @@ impl LiteLlmProvider {
         token: &str,
         fallback_user_id: Option<&str>,
         window: ReportingWindow,
-    ) -> Result<(KeyInfo, UsageReport), TrackerError> {
-        let key_info = self.fetch_key_info(http, base_url, token).await?;
+    ) -> Result<(Option<KeyInfo>, UsageReport), TrackerError> {
+        let key_info = match self.fetch_key_info(http, base_url, token).await {
+            Ok(key_info) => key_info,
+            Err(error) => return Ok((None, report_budget_exceeded(error)?)),
+        };
+        let report = match self
+            .fetch_report_for_key(http, base_url, token, &key_info, fallback_user_id, window)
+            .await
+        {
+            Ok(report) => report,
+            Err(error) => report_budget_exceeded(error)?,
+        };
+        Ok((Some(key_info), report))
+    }
+
+    async fn fetch_report_for_key(
+        &self,
+        http: &reqwest::Client,
+        base_url: &str,
+        token: &str,
+        key_info: &KeyInfo,
+        fallback_user_id: Option<&str>,
+        window: ReportingWindow,
+    ) -> Result<UsageReport, TrackerError> {
         let user_id = key_info.user_id.as_deref().or(fallback_user_id);
         let activity = self
             .fetch_activity(
@@ -171,7 +196,7 @@ impl LiteLlmProvider {
             month_to_date_spend,
             window,
         );
-        Ok((key_info, report))
+        Ok(report)
     }
 
     fn endpoint(&self, base_url: &str, path: &str) -> String {
@@ -255,14 +280,21 @@ impl TrackerProvider for LiteLlmProvider {
         let (key_info, report) = self
             .fetch_report(&http, &base_url, &token, None, window)
             .await?;
+        let KeyInfo {
+            user_id,
+            key_alias,
+            team_id,
+            team_alias,
+            ..
+        } = key_info.unwrap_or_default();
 
         let mut public_settings = Map::new();
         public_settings.insert(BASE_URL.into(), Value::String(base_url));
         public_settings.insert(WINDOW.into(), Value::String(window.as_str().into()));
-        insert_optional_string(&mut public_settings, USER_ID, key_info.user_id);
-        insert_optional_string(&mut public_settings, KEY_ALIAS, key_info.key_alias);
-        insert_optional_string(&mut public_settings, TEAM_ID, key_info.team_id);
-        insert_optional_string(&mut public_settings, TEAM_ALIAS, key_info.team_alias);
+        insert_optional_string(&mut public_settings, USER_ID, user_id);
+        insert_optional_string(&mut public_settings, KEY_ALIAS, key_alias);
+        insert_optional_string(&mut public_settings, TEAM_ID, team_id);
+        insert_optional_string(&mut public_settings, TEAM_ALIAS, team_alias);
         let mut secrets = SecretMap::new();
         secrets.insert(TOKEN.into(), Secret::new(token));
         Ok(PreparedSetup {
@@ -290,11 +322,9 @@ impl TrackerProvider for LiteLlmProvider {
             TrackerError::new("authentication_failed", "tracker credential is missing")
         })?;
         let fallback_user_id = ctx.tracker.settings.get(USER_ID).and_then(Value::as_str);
-        let report = self
+        let (_, report) = self
             .fetch_report(&http, base_url, token.expose(), fallback_user_id, window)
-            .await
-            .map(|(_, report)| report)
-            .or_else(report_budget_exceeded)?;
+            .await?;
         cache.store(&report);
         Ok(report)
     }
@@ -583,7 +613,7 @@ struct KeyInfoResponse {
     info: KeyInfo,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct KeyInfo {
     user_id: Option<String>,
     key_alias: Option<String>,
@@ -767,6 +797,8 @@ fn into_report(
             tier: MetricTier::Primary,
             ..counter_metric("month-spend", "Spend this month", "usd", spend, "month")
         });
+    } else if let Some(spend) = metrics.iter_mut().find(|metric| metric.id == "spend") {
+        spend.tier = MetricTier::Primary;
     }
     let identity = identity(&key_info);
     let mut attributes = Map::new();
@@ -1129,6 +1161,7 @@ mod tests {
         assert_eq!(report.metrics.len(), 10);
         assert_eq!(report.metrics[0].id, "spend");
         assert_eq!(report.metrics[0].value, Some(3.5));
+        assert_eq!(report.metrics[0].tier, MetricTier::Detail);
         let budget = report
             .metrics
             .iter()
@@ -1165,6 +1198,7 @@ mod tests {
             .find(|metric| metric.id == "budget")
             .unwrap();
         assert_eq!(budget.label, "User budget");
+        assert_eq!(report.metrics[0].tier, MetricTier::Detail);
         assert_eq!(budget.used, Some(3.78752364));
         assert_eq!(budget.remaining, Some(36.21247636));
         assert_eq!(budget.limit, Some(40.0));
@@ -1301,6 +1335,11 @@ mod tests {
         let report = into_report(key_info, None, activity, None, ReportingWindow::Seven);
 
         assert_eq!(report.metrics.len(), 1);
+        assert_eq!(report.metrics[0].id, "spend");
+        assert_eq!(report.metrics[0].tier, MetricTier::Primary);
+        assert_eq!(report.metrics[0].value, Some(2.0));
+        assert_eq!(report.metrics[0].limit, None);
+        assert_eq!(report.metrics[0].remaining, None);
         assert_eq!(report.metrics[0].period.as_deref(), Some("7d"));
     }
 
@@ -1372,6 +1411,68 @@ mod tests {
                 .unwrap();
             assert_eq!(cached, report);
         }
+    }
+
+    async fn mock_budget_exceeded(server: &MockServer, path: &str) {
+        server
+            .mock_async(|when, then| {
+                when.method(GET).path(path);
+                then.status(422).json_body(serde_json::json!({"error": {
+                    "type": "budget_exceeded",
+                    "message": "Budget has been exceeded! TeamMember=sk-user-secret:1000 Current cost: 40.0, Max budget: 40.0",
+                    "code": "422"
+                }}));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn setup_accepts_a_key_whose_budget_blocks_key_info() {
+        let server = MockServer::start_async().await;
+        mock_budget_exceeded(&server, "/key/info").await;
+        let provider = LiteLlmProvider::test_base_url(server.base_url());
+
+        let prepared = provider
+            .validate_setup(&setup_context(), setup_input())
+            .await
+            .unwrap();
+
+        let mut settings: Vec<_> = prepared.public_settings.keys().cloned().collect();
+        settings.sort();
+        assert_eq!(settings, [BASE_URL, WINDOW]);
+        assert_eq!(prepared.secrets[TOKEN].expose(), "sk-user-secret");
+        let report = prepared.initial_report.unwrap();
+        crate::validate_report(&report).unwrap();
+        assert_eq!(report.metrics.len(), 1);
+        assert_eq!(report.metrics[0].id, "budget");
+        assert_eq!(report.metrics[0].remaining, Some(0.0));
+        assert_eq!(report.metrics[0].used, Some(40.0));
+        assert_eq!(report.metrics[0].limit, Some(40.0));
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("sk-user-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_keeps_key_metadata_when_a_later_endpoint_is_blocked() {
+        let server = MockServer::start_async().await;
+        mock_key_info(&server, 200, key_info_without_budget_body()).await;
+        mock_budget_exceeded(&server, "/user/daily/activity/aggregated").await;
+        let provider = LiteLlmProvider::test_base_url(server.base_url());
+
+        let prepared = provider
+            .validate_setup(&setup_context(), setup_input())
+            .await
+            .unwrap();
+
+        assert_eq!(prepared.public_settings[USER_ID], "user-7");
+        assert_eq!(prepared.public_settings[KEY_ALIAS], "management-key");
+        assert_eq!(prepared.public_settings[TEAM_ID], "team-3");
+        let report = prepared.initial_report.unwrap();
+        assert_eq!(report.metrics[0].id, "budget");
+        assert_eq!(report.metrics[0].remaining, Some(0.0));
     }
 
     #[tokio::test]

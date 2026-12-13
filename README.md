@@ -22,8 +22,14 @@ Percentage quotas in the human report use the singular unit, such as
 `used: 3 of 100 percent (3.0%)`.
 
 LiteLLM's explicit `budget_exceeded` responses are reported as zero remaining
-budget, even when the proxy blocks usage endpoints. Amounts are included when
-available; reset times and detailed counters remain unknown.
+budget, even when the proxy blocks usage endpoints. This applies to setup too,
+so a key whose budget is already spent can still be added. Amounts are included
+when available; reset times and detailed counters remain unknown.
+
+When LiteLLM provides no recognized key or user budget, `yaait usage` shows
+spend since the start of the calendar month, falling back to reported spend for
+the configured reporting window if the monthly total is unavailable. Token and
+request counts remain available with `--details`; remaining budget stays unknown.
 
 ## Supported providers
 
