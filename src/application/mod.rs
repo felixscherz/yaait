@@ -106,7 +106,8 @@ pub struct UsageResult {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckResult {
-    pub data: CheckData,
+    /// `None` when there is nothing to check; `errors` then says why.
+    pub data: Option<CheckData>,
     pub warnings: Vec<TrackerError>,
     pub errors: Vec<TrackerError>,
 }
@@ -432,13 +433,22 @@ impl App {
             )
             .await?;
         if usage.data.trackers.is_empty() && usage.errors.is_empty() {
-            return Err(TrackerError::new(
-                "no_trackers",
-                "no enabled trackers to check",
-            ));
+            // Keep discovery warnings: they can explain why nothing is enabled.
+            return Ok(CheckResult {
+                data: None,
+                warnings: usage.warnings,
+                errors: vec![TrackerError::new(
+                    "no_trackers",
+                    "no enabled trackers to check",
+                )],
+            });
         }
         Ok(CheckResult {
-            data: evaluate_check(&usage.data.trackers, &usage.errors, &criteria),
+            data: Some(evaluate_check(
+                &usage.data.trackers,
+                &usage.errors,
+                &criteria,
+            )),
             warnings: usage.warnings,
             errors: usage.errors,
         })

@@ -21,7 +21,8 @@ pub struct CheckCriteria {
     /// Smallest acceptable `remaining_ratio`, from 0 to 1. `None` accepts any
     /// `available` or `low` tracker.
     pub min_remaining: Option<f64>,
-    /// Let trackers whose assessment is `unknown` pass.
+    /// Let trackers whose assessment is `unknown` pass, and, with
+    /// `min_remaining`, trackers that have budget but no ratio to compare.
     pub allow_unknown: bool,
 }
 
@@ -57,15 +58,21 @@ pub struct CheckData {
     pub trackers: Vec<TrackerCheck>,
 }
 
-/// Parses a `--min-remaining` value: a percentage such as `20%` or a fraction
-/// such as `0.2`, both from 0 to 100% inclusive.
+/// Parses a `--min-remaining` value: a percentage such as `20%`, or a bare
+/// number read as a fraction, so `0.2` is 20% and `1` is 100%.
+///
+/// The result is rounded up to four decimal places, the precision of
+/// [`Assessment::remaining_ratio`]. Ratios are multiples of 0.0001, so this
+/// never changes which trackers pass, and the threshold shown to users is the
+/// one compared.
 pub fn parse_min_remaining(raw: &str) -> Result<f64, String> {
     let raw = raw.trim();
     let (number, scale, range) = match raw.strip_suffix('%') {
         Some(percent) => (percent.trim(), 100.0, "0% to 100%"),
-        None => (raw, 1.0, "0 to 1"),
+        None => (raw, 1.0, "0 to 1 (1 means 100%)"),
     };
-    let invalid = || "use a percentage such as 20% or a fraction such as 0.2".to_owned();
+    let invalid =
+        || "use a percentage such as 20%, or a fraction such as 0.2 (1 means 100%)".to_owned();
     let value: f64 = number.parse().map_err(|_| invalid())?;
     if !value.is_finite() {
         return Err(invalid());
@@ -73,7 +80,13 @@ pub fn parse_min_remaining(raw: &str) -> Result<f64, String> {
     if !(0.0..=scale).contains(&value) {
         return Err(format!("must be from {range}"));
     }
-    Ok(value / scale)
+    Ok(round_up_to_ratio_precision(value / scale))
+}
+
+fn round_up_to_ratio_precision(ratio: f64) -> f64 {
+    // Remove float noise first, so 0.07 * 10000 = 700.0000000000001 stays 700.
+    let scaled = (ratio * 10_000.0 * 1_000_000.0).round() / 1_000_000.0;
+    (scaled.ceil() / 10_000.0).clamp(0.0, 1.0)
 }
 
 /// Decides whether one tracker's assessment passes `criteria`.
@@ -85,6 +98,7 @@ pub fn check_assessment(assessment: &Assessment, criteria: &CheckCriteria) -> Op
         AssessmentStatus::Available | AssessmentStatus::Low => {
             let threshold = criteria.min_remaining?;
             match assessment.remaining_ratio {
+                None if criteria.allow_unknown => None,
                 None => Some(CheckReason::RatioUnknown),
                 Some(ratio) if ratio < threshold => Some(CheckReason::BelowThreshold),
                 Some(_) => None,
@@ -169,6 +183,16 @@ mod tests {
         assert_eq!(parse_min_remaining("1"), Ok(1.0));
         assert_eq!(parse_min_remaining("100%"), Ok(1.0));
         assert_eq!(parse_min_remaining("12.5%"), Ok(0.125));
+        assert_eq!(parse_min_remaining("7%"), Ok(0.07));
+        assert_eq!(parse_min_remaining("0.57"), Ok(0.57));
+    }
+
+    #[test]
+    fn thresholds_round_up_to_ratio_precision() {
+        assert_eq!(parse_min_remaining("0.200001"), Ok(0.2001));
+        assert_eq!(parse_min_remaining("20.001%"), Ok(0.2001));
+        assert_eq!(parse_min_remaining("0.12345"), Ok(0.1235));
+        assert_eq!(parse_min_remaining("0.99999"), Ok(1.0));
     }
 
     #[test]
@@ -225,6 +249,13 @@ mod tests {
         assert_eq!(
             check_assessment(&assessment(AssessmentStatus::Available, None), &strict),
             Some(CheckReason::RatioUnknown)
+        );
+        assert_eq!(
+            check_assessment(
+                &assessment(AssessmentStatus::Available, None),
+                &criteria(Some(0.3), true)
+            ),
+            None
         );
         assert_eq!(
             check_assessment(

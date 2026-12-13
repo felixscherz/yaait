@@ -71,6 +71,34 @@ impl Envelope {
 
     /// The response of `yaait check`. `ok` says whether every selected
     /// tracker reported, not whether the check passed; that is `data.passed`.
+    fn check_exit_code(&self) -> u8 {
+        let Some(passed) = self.data.get("passed").and_then(Value::as_bool) else {
+            return 1;
+        };
+        if passed {
+            return 0;
+        }
+        if self.ok {
+            return 3;
+        }
+        // The check failed and some tracker errored. In `all` mode a failure
+        // of a tracker that did report decides the outcome; otherwise the
+        // erroring trackers could have changed it. In `any` mode nothing
+        // passed, so the erroring trackers always could have.
+        let definite_failure = self.data.get("mode").and_then(Value::as_str) == Some("all")
+            && self
+                .data
+                .get("trackers")
+                .and_then(Value::as_array)
+                .is_some_and(|trackers| {
+                    trackers.iter().any(|tracker| {
+                        tracker.get("passed").and_then(Value::as_bool) == Some(false)
+                            && tracker.get("reason").and_then(Value::as_str) != Some("error")
+                    })
+                });
+        if definite_failure { 3 } else { 1 }
+    }
+
     pub fn check<T: Serialize>(
         data: T,
         warnings: Vec<TrackerError>,
@@ -88,15 +116,12 @@ impl Envelope {
     }
 
     /// The process exit status: `0` success, `1` failure, `2` partial usage
-    /// results. `check` instead exits `0` when the check passed, `3` when it
-    /// failed and every tracker reported, and `1` otherwise.
+    /// results. `check` exits by its outcome, `0` passed or `3` failed, when
+    /// the outcome holds whatever the trackers that failed to report would
+    /// have said, and `1` otherwise.
     pub fn exit_code(&self) -> u8 {
         if self.command == "check" {
-            return match self.data.get("passed").and_then(Value::as_bool) {
-                Some(true) => 0,
-                Some(false) if self.ok => 3,
-                _ => 1,
-            };
+            return self.check_exit_code();
         }
         if self.partial {
             2
@@ -115,16 +140,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn check_exit_codes_separate_failure_from_errors() {
-        let error = || vec![TrackerError::new("timeout", "timed out").tracker("work")];
-        let passed = json!({"passed": true});
-        let failed = json!({"passed": false});
-        assert_eq!(Envelope::check(&passed, vec![], vec![]).exit_code(), 0);
-        assert_eq!(Envelope::check(&passed, vec![], error()).exit_code(), 0);
-        assert_eq!(Envelope::check(&failed, vec![], vec![]).exit_code(), 3);
-        assert_eq!(Envelope::check(&failed, vec![], error()).exit_code(), 1);
+    fn check_exit_codes_follow_the_decided_outcome() {
+        let error = || vec![TrackerError::new("timeout", "timed out").tracker("broken")];
+        let entry = |passed: bool, reason: Value| json!({"passed": passed, "reason": reason});
+        let errored = entry(false, json!("error"));
+        let data = |passed: bool, mode: &str, trackers: Vec<Value>| json!({"passed": passed, "mode": mode, "trackers": trackers});
+        let cases = [
+            // Every tracker reported.
+            (data(true, "all", vec![entry(true, Value::Null)]), vec![], 0),
+            (
+                data(false, "all", vec![entry(false, json!("exhausted"))]),
+                vec![],
+                3,
+            ),
+            // all: a reported failure decides it.
+            (
+                data(
+                    false,
+                    "all",
+                    vec![entry(false, json!("unknown")), errored.clone()],
+                ),
+                error(),
+                3,
+            ),
+            // all: every reported tracker passed, the error could change it.
+            (
+                data(
+                    false,
+                    "all",
+                    vec![entry(true, Value::Null), errored.clone()],
+                ),
+                error(),
+                1,
+            ),
+            // any: one pass decides it.
+            (
+                data(true, "any", vec![entry(true, Value::Null), errored.clone()]),
+                error(),
+                0,
+            ),
+            // any: nothing passed, the error could change it.
+            (
+                data(
+                    false,
+                    "any",
+                    vec![entry(false, json!("exhausted")), errored.clone()],
+                ),
+                error(),
+                1,
+            ),
+        ];
+        for (data, errors, code) in cases {
+            let envelope = Envelope::check(&data, vec![], errors);
+            assert!(!envelope.partial);
+            assert_eq!(envelope.exit_code(), code, "{data}");
+        }
+        let nothing = Envelope::check(Value::Null, vec![], error());
+        assert_eq!(nothing.exit_code(), 1);
         let check_error = Envelope::failure("check", TrackerError::invalid("bad"));
         assert_eq!(check_error.exit_code(), 1);
-        assert!(!Envelope::check(&passed, vec![], error()).partial);
     }
 }

@@ -70,7 +70,7 @@ enum Command {
     Usage(UsageArgs),
     /// Pass or fail depending on whether trackers have budget left
     #[command(
-        after_help = "Exit status: 0 when the check passes, 3 when it fails and every selected\ntracker reported, and 1 on errors or when the check fails and a tracker\nfailed to report. A check that passes despite such errors exits 0.\n\nA tracker passes when its assessment is available or low and, with\n--min-remaining, its remaining ratio is at least the threshold. Exhausted\ntrackers fail. Unknown trackers fail unless --allow-unknown is given. With\n--min-remaining, trackers without a ratio, such as balances, fail.\n\nExamples:\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --tracker copilot-personal --tracker copilot-work --any\n  yaait --format json check --min-remaining 0.1"
+        after_help = "Exit status: 0 when the check passes and 3 when it fails, also when a tracker\nfailed to report but its result could not change the outcome. 1 on errors,\nincluding when a tracker that failed to report could have changed the\noutcome.\n\nA tracker passes when its assessment is available or low and, with\n--min-remaining, its remaining ratio is at least the threshold. Exhausted\ntrackers fail. Unknown trackers fail unless --allow-unknown is given. With\n--min-remaining, trackers without a ratio, such as balances, fail unless\n--allow-unknown is given.\n\n--min-remaining takes a percentage such as 20%, the recommended form, or a\nbare number read as a fraction: 0.2 is 20% and 1 is 100%.\n\nExamples:\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --tracker copilot-personal --tracker copilot-work --any\n  yaait --format json check --min-remaining 10%"
     )]
     Check(CheckArgs),
     /// Update yaait to the latest stable release or a specific version
@@ -165,13 +165,15 @@ struct CheckArgs {
     /// Check a specific tracker; repeat to select multiple trackers
     #[arg(long = "tracker")]
     trackers: Vec<String>,
-    /// Smallest remaining share to pass, as a percentage (20%) or fraction (0.2)
+    /// Smallest remaining share to pass: a percentage such as 20% (recommended),
+    /// or a bare number read as a fraction, so 0.2 is 20% and 1 is 100%
     #[arg(long, value_name = "VALUE", value_parser = yaait::parse_min_remaining)]
     min_remaining: Option<f64>,
     /// Pass when at least one selected tracker passes instead of all
     #[arg(long)]
     any: bool,
-    /// Let trackers whose budget is unknown pass
+    /// Let trackers whose budget is unknown pass, and with --min-remaining,
+    /// trackers with no ratio to compare, such as balances
     #[arg(long)]
     allow_unknown: bool,
     /// Bypass cached usage reports and query every selected tracker

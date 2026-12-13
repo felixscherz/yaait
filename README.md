@@ -40,8 +40,9 @@ for the rules.
 
 `yaait check` turns assessments into an exit status for scripts and hooks: `0`
 when the selected trackers have budget left, `3` when they don't, and `1` on
-errors. Add `--min-remaining 20%` to require headroom and `--any` to accept
-any one tracker:
+errors, including a failed fetch that could change the result. Add
+`--min-remaining 20%` to require headroom and `--any` to accept any one
+tracker:
 
 ```sh
 yaait check --tracker claude-work --min-remaining 20%

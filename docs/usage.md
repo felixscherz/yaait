@@ -116,7 +116,7 @@ trackers have budget left? Scripts and hooks can use it without parsing JSON.
 yaait check                                            # Every enabled tracker
 yaait check --tracker claude-work --min-remaining 20%  # One tracker, 20% left
 yaait check --tracker copilot-personal --tracker copilot-work --any
-yaait --format json check --min-remaining 0.1
+yaait --format json check --min-remaining 10%
 ```
 
 It collects usage like `yaait usage`, including the five-minute cache, so
@@ -130,24 +130,35 @@ Other trackers fail with a reason:
 | `exhausted` | The tracker has no budget left. |
 | `unknown` | The budget is unknown. Pass `--allow-unknown` to let these trackers pass. |
 | `below_threshold` | `remaining_ratio` is below `--min-remaining`. |
-| `ratio_unknown` | `--min-remaining` was given, but the tracker has no ratio to compare, such as a balance without a limit. |
+| `ratio_unknown` | `--min-remaining` was given, but the tracker has no ratio to compare, such as a balance without a limit. Pass `--allow-unknown` to let these trackers pass. |
 | `error` | The tracker failed to report. Its error is reported as for `usage`. |
 
-`--min-remaining` takes a percentage, such as `20%`, or a fraction from 0 to 1,
-such as `0.2`. It compares against the assessment's `remaining_ratio`, which is
-rounded to four decimal places. Without `--min-remaining`, a `low` tracker
-still passes.
+`--min-remaining` takes a percentage, such as `20%`, or a bare number, which is
+read as a fraction from 0 to 1: `0.2` is 20% and `1` is 100%. Prefer the `%`
+form, which can't be mistaken for a percentage. The threshold is compared with
+the assessment's `remaining_ratio`, which has four decimal places, so a finer
+threshold is rounded up to that precision; this does not change which trackers
+pass. `data.min_remaining` and the human output show the rounded threshold.
+Without `--min-remaining`, a `low` tracker still passes.
 
 By default every selected tracker must pass. With `--any`, one is enough.
 Without `--tracker`, every enabled tracker is checked; if there is none, the
-command fails with `no_trackers`.
+command fails with `no_trackers`, and warnings explain why, such as a tracker
+whose provider this version doesn't support.
 
 Exit statuses:
 
-- `0`: the check passed, even if another tracker failed to report.
-- `3`: the check failed and every selected tracker reported.
-- `1`: an error, such as an invalid argument or a disabled tracker, or the
-  check failed and a tracker failed to report. `check` never exits `2`.
+- `0`: the check passed.
+- `3`: the check failed.
+- `1`: an error, such as an invalid argument or a disabled tracker, or an
+  outcome that depends on a tracker that failed to report.
+
+A tracker that fails to report doesn't decide the outcome on its own. If the
+trackers that did report decide it anyway, `check` exits by that outcome: with
+`--any`, one passing tracker means `0`; without it, one failing tracker that
+reported means `3`. Otherwise it exits `1`: without `--any` when every tracker
+that reported passed, and with `--any` when none passed. `check` never exits
+`2`.
 
 Human output has one line per tracker and the overall result on stdout:
 

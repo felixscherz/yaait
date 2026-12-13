@@ -132,6 +132,9 @@ fn check_note(tracker: &Value, data: &Value) -> String {
         .unwrap_or_default();
     match text(tracker, "reason") {
         None if status == "unknown" => "unknown budget, allowed".into(),
+        None if ratio.is_none() && data.get("min_remaining").is_some_and(Value::is_number) => {
+            format!("{status}, balance has no ratio, allowed")
+        }
         None => with_ratio(status),
         Some("exhausted") => match text(assessment, "available_again_at") {
             Some(again) => {
@@ -164,6 +167,9 @@ fn fmt_floor_percent(ratio: f64) -> String {
     format!("{}%", percent.floor() as u32)
 }
 
+/// A `--min-remaining` threshold as a percentage. Thresholds are multiples
+/// of 0.0001, the precision they are compared at, so two decimal places of a
+/// percent show the compared value exactly.
 fn fmt_threshold(ratio: f64) -> String {
     let percent = format!("{:.2}", ratio * 100.0);
     format!("{}%", percent.trim_end_matches('0').trim_end_matches('.'))
@@ -908,5 +914,6 @@ mod tests {
         assert_eq!(fmt_floor_percent(0.004), "<1%");
         assert_eq!(fmt_threshold(0.125), "12.5%");
         assert_eq!(fmt_threshold(0.2), "20%");
+        assert_eq!(fmt_threshold(0.2001), "20.01%");
     }
 }

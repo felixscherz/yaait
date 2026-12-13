@@ -976,6 +976,19 @@ fn check_requires_every_tracker_or_any_with_two_trackers_of_one_provider() {
         }
     }
 
+    // Thresholds finer than a ratio's precision are rounded up, so the
+    // threshold shown is the one compared.
+    let (response, stdout, _) = run_check(
+        home.path(),
+        &["--tracker", "litellm-active", "--min-remaining", "0.800001"],
+        3,
+    );
+    assert_eq!(response["data"]["min_remaining"], 0.8001);
+    assert!(
+        stdout.starts_with("fail  litellm-active (available, 80% left, below 80.01%)\n"),
+        "{stdout}"
+    );
+
     // A threshold does not rescue an exhausted tracker under --any.
     let (response, _, _) = run_check(home.path(), &["--any", "--min-remaining", "90%"], 3);
     assert_eq!(response["data"]["passed"], false);
@@ -1050,6 +1063,26 @@ fn check_handles_balances_and_unknown_budgets() {
         "{stdout}"
     );
 
+    let (response, stdout, _) = run_check(
+        home.path(),
+        &[
+            "--tracker",
+            "deepseek-balance",
+            "--min-remaining",
+            "10%",
+            "--allow-unknown",
+        ],
+        0,
+    );
+    assert_eq!(
+        check_entry(&response, "deepseek-balance")["reason"],
+        Value::Null
+    );
+    assert!(
+        stdout.starts_with("pass  deepseek-balance (available, balance has no ratio, allowed)\n"),
+        "{stdout}"
+    );
+
     let (response, stdout, _) = run_check(home.path(), &["--tracker", "deepseek-unknown"], 3);
     let unknown = check_entry(&response, "deepseek-unknown");
     assert_eq!(unknown["reason"], "unknown");
@@ -1078,10 +1111,17 @@ fn check_handles_balances_and_unknown_budgets() {
 
 #[cfg(unix)]
 #[test]
-fn check_attributes_tracker_errors_and_exits_one_unless_it_passes() {
+fn check_attributes_tracker_errors_and_exits_by_the_decided_outcome() {
     let server = litellm_check_server();
     let home = tempfile::tempdir().unwrap();
-    add_litellm_trackers(home.path(), &server, &[("litellm-active", "sk-active")]);
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[
+            ("litellm-active", "sk-active"),
+            ("litellm-exhausted", "sk-exhausted"),
+        ],
+    );
     // Setup would reject the failing key, so register it directly.
     register_tracker(
         home.path(),
@@ -1091,26 +1131,59 @@ fn check_attributes_tracker_errors_and_exits_one_unless_it_passes() {
         serde_json::json!({"base_url": server.base_url(), "window": "30d"}),
     );
 
-    let output = yaait_in(home.path())
-        .args(["--format", "json", "check", "--refresh"])
+    let check = |args: &[&str], code: i32| {
+        let output = yaait_in(home.path())
+            .args(["--format", "json", "check"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["command"], "check");
+        assert_eq!(response["ok"], false, "{args:?}");
+        assert_eq!(response["partial"], false);
+        let errors = response["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{args:?}");
+        assert_eq!(errors[0]["tracker_id"], "litellm-broken");
+        let broken = check_entry(&response, "litellm-broken");
+        assert_eq!(broken["passed"], false);
+        assert_eq!(broken["reason"], "error");
+        assert_eq!(broken["provider"], "litellm");
+        assert_eq!(broken["assessment"], Value::Null);
+        assert_eq!(broken["observed_at"], Value::Null);
+        response
+    };
+    let active = ["--tracker", "litellm-active", "--tracker", "litellm-broken"];
+    let exhausted = [
+        "--tracker",
+        "litellm-exhausted",
+        "--tracker",
+        "litellm-broken",
+    ];
+
+    // all: every tracker that reported passed, so the error could change it.
+    let response = check(&[&["--refresh"][..], &active].concat(), 1);
+    assert_eq!(response["data"]["passed"], false);
+    assert_eq!(check_entry(&response, "litellm-active")["passed"], true);
+    // all: a reported failure decides the outcome despite the error.
+    let response = check(&exhausted, 3);
+    assert_eq!(response["data"]["passed"], false);
+    assert_eq!(
+        check_entry(&response, "litellm-exhausted")["reason"],
+        "exhausted"
+    );
+    // any: a reported pass decides the outcome despite the error.
+    let response = check(&[&["--any"][..], &active].concat(), 0);
+    assert_eq!(response["data"]["passed"], true);
+    // any: nothing passed, so the error could change it.
+    let response = check(&[&["--any"][..], &exhausted].concat(), 1);
+    assert_eq!(response["data"]["passed"], false);
+
+    let human = yaait_in(home.path())
+        .arg("check")
+        .args(active)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["command"], "check");
-    assert_eq!(response["ok"], false);
-    assert_eq!(response["partial"], false);
-    assert_eq!(response["data"]["passed"], false);
-    assert_eq!(response["errors"][0]["tracker_id"], "litellm-broken");
-    let broken = check_entry(&response, "litellm-broken");
-    assert_eq!(broken["passed"], false);
-    assert_eq!(broken["reason"], "error");
-    assert_eq!(broken["provider"], "litellm");
-    assert_eq!(broken["assessment"], Value::Null);
-    assert_eq!(broken["observed_at"], Value::Null);
-    assert_eq!(check_entry(&response, "litellm-active")["passed"], true);
-
-    let human = yaait_in(home.path()).arg("check").output().unwrap();
     assert_eq!(human.status.code(), Some(1));
     let stdout = String::from_utf8(human.stdout).unwrap();
     let stderr = String::from_utf8(human.stderr).unwrap();
@@ -1120,17 +1193,12 @@ fn check_attributes_tracker_errors_and_exits_one_unless_it_passes() {
     );
     assert!(stderr.contains("litellm-broken"), "{stderr}");
     assert!(!stderr.contains("sk-"), "{stderr}");
-
-    // Another tracker passing settles --any despite the error.
-    let output = yaait_in(home.path())
-        .args(["--format", "json", "check", "--any"])
+    let human = yaait_in(home.path())
+        .arg("check")
+        .args(exhausted)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(0));
-    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(response["ok"], false);
-    assert_eq!(response["data"]["passed"], true);
-    assert_eq!(response["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(human.status.code(), Some(3));
 }
 
 #[test]
@@ -1157,7 +1225,7 @@ fn check_rejects_invalid_thresholds() {
 
 #[cfg(unix)]
 #[test]
-fn check_without_trackers_is_an_error() {
+fn check_without_trackers_is_an_error_that_keeps_discovery_warnings() {
     let home = tempfile::tempdir().unwrap();
     let output = yaait_in(home.path())
         .args(["--format", "json", "check"])
@@ -1166,5 +1234,33 @@ fn check_without_trackers_is_an_error() {
     assert_eq!(output.status.code(), Some(1));
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(response["command"], "check");
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["data"], Value::Null);
     assert_eq!(response["errors"][0]["code"], "no_trackers");
+    assert_eq!(response["warnings"], serde_json::json!([]));
+
+    // The only tracker uses a provider this build does not know.
+    register_tracker(
+        home.path(),
+        "retired-work",
+        "retired-provider",
+        "sk-unused",
+        serde_json::json!({}),
+    );
+    let output = yaait_in(home.path())
+        .args(["--format", "json", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["errors"][0]["code"], "no_trackers");
+    assert_eq!(response["warnings"][0]["code"], "unknown_provider");
+    assert_eq!(response["warnings"][0]["tracker_id"], "retired-work");
+
+    let human = yaait_in(home.path()).arg("check").output().unwrap();
+    assert_eq!(human.status.code(), Some(1));
+    assert!(human.stdout.is_empty());
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(stderr.contains("unknown_provider"), "{stderr}");
+    assert!(stderr.contains("no_trackers"), "{stderr}");
 }
