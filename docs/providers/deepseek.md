@@ -22,7 +22,9 @@ printf '%s' '{"token":"…"}' | yaait add --provider deepseek --input - deepseek
 
 The summary shows available balances separately for each currency. `--details`
 adds granted and topped-up balances when DeepSeek returns them. JSON includes
-`is_available`, DeepSeek's indication that the balance permits API calls.
+`is_available`, DeepSeek's indication that the balance permits API calls. When
+it is `false`, the tracker's [assessment](../usage.md#assessment) is
+`exhausted`, whatever the balance.
 
 The API does not report spending limits, reset times, or account identity.
 Keys for the same account report the same balance, so do not add those balances

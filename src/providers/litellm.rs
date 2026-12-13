@@ -482,6 +482,7 @@ fn report_budget_exceeded(error: TrackerError) -> Result<UsageReport, TrackerErr
         return Err(error);
     }
     Ok(UsageReport {
+        accepts_requests: None,
         observed_at: Utc::now(),
         identity: None,
         metrics: vec![UsageMetric {
@@ -808,6 +809,7 @@ fn into_report(
     insert_optional_string(&mut attributes, USER_ID, key_info.user_id);
     insert_optional_string(&mut attributes, TEAM_ID, key_info.team_id);
     UsageReport {
+        accepts_requests: None,
         observed_at: Utc::now(),
         identity,
         metrics,

@@ -69,6 +69,11 @@ fn is_false(value: &bool) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct UsageReport {
     pub observed_at: DateTime<Utc>,
+    /// The provider's own statement on whether the account accepts requests,
+    /// such as DeepSeek's `is_available`. `None` when the provider does not
+    /// say. `Some(false)` makes the tracker's assessment `exhausted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_requests: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
     pub metrics: Vec<UsageMetric>,
@@ -98,7 +103,11 @@ impl TrackerReport {
             description: tracker.description.clone(),
             observed_at: report.observed_at,
             identity: report.identity,
-            assessment: super::assess(&report.metrics, super::DEFAULT_LOW_THRESHOLD),
+            assessment: super::assess(
+                &report.metrics,
+                report.accepts_requests,
+                super::DEFAULT_LOW_THRESHOLD,
+            ),
             metrics: report.metrics,
             attributes: report.attributes,
         }
@@ -148,7 +157,12 @@ pub fn validate_report(report: &UsageReport) -> Result<(), TrackerError> {
         }
         let valid_shape = match metric.kind {
             MetricKind::Quota => {
-                (metric.used.is_some() || metric.remaining.is_some() || metric.limit.is_some())
+                // A quota the provider marks `unlimited` has no amounts to
+                // report; its budget stays unknown rather than zero.
+                (metric.used.is_some()
+                    || metric.remaining.is_some()
+                    || metric.limit.is_some()
+                    || metric.attributes.get("unlimited") == Some(&Value::Bool(true)))
                     && metric.value.is_none()
             }
             MetricKind::Balance => {
@@ -209,6 +223,7 @@ mod tests {
     #[test]
     fn rejects_duplicate_metrics() {
         let report = UsageReport {
+            accepts_requests: None,
             observed_at: Utc::now(),
             identity: None,
             metrics: vec![quota("chat"), quota("chat")],

@@ -226,6 +226,7 @@ fn into_report(payload: Payload) -> Result<UsageReport, TrackerError> {
         }
     }
     Ok(UsageReport {
+        accepts_requests: Some(payload.is_available),
         observed_at: Utc::now(),
         identity: None,
         metrics,
@@ -477,6 +478,21 @@ mod balance_tests {
         let report = into_report(serde_json::from_value(value).map_err(|_| invalid_response())?)?;
         crate::validate_report(&report)?;
         Ok(report)
+    }
+
+    #[test]
+    fn an_unavailable_account_is_assessed_as_exhausted() {
+        let body = |available: bool| json!({"is_available":available,"balance_infos":[{"currency":"USD","total_balance":"12.00"}]});
+        let report = parse(body(false)).unwrap();
+        assert_eq!(report.accepts_requests, Some(false));
+        let assessment = crate::assess(&report.metrics, report.accepts_requests, 0.2);
+        assert_eq!(assessment.status, crate::AssessmentStatus::Exhausted);
+        assert_eq!(assessment.available_again_at, None);
+
+        let report = parse(body(true)).unwrap();
+        assert_eq!(report.accepts_requests, Some(true));
+        let assessment = crate::assess(&report.metrics, report.accepts_requests, 0.2);
+        assert_eq!(assessment.status, crate::AssessmentStatus::Available);
     }
 
     #[test]

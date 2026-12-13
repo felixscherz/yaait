@@ -38,7 +38,7 @@ pub struct Assessment {
 enum Headroom {
     /// No budget left. Carries the reset time when known.
     Exhausted(Option<DateTime<Utc>>, Option<f64>),
-    /// Budget left as a share of a known limit.
+    /// Budget left as an unrounded share of a known limit.
     Ratio(f64),
     /// Budget left, but no limit to compare it with.
     Positive,
@@ -49,8 +49,30 @@ enum Headroom {
 /// Only primary metrics that are not fallback budgets count. Quotas count when
 /// their remaining amount is known; balances count as a group that is
 /// exhausted only when every balance is zero or less. Counters and gauges never
-/// count. Missing data yields `unknown`, never `available`.
-pub fn assess(metrics: &[UsageMetric], low_threshold: f64) -> Assessment {
+/// count. When no metric counts the result is `unknown`.
+///
+/// `accepts_requests` is the provider's own statement about the account. When
+/// it is `Some(false)` the tracker is `exhausted` whatever its metrics say,
+/// with no known time at which it becomes available again.
+pub fn assess(
+    metrics: &[UsageMetric],
+    accepts_requests: Option<bool>,
+    low_threshold: f64,
+) -> Assessment {
+    let mut result = assess_metrics(metrics, low_threshold);
+    if accepts_requests == Some(false) {
+        if result.status != AssessmentStatus::Exhausted {
+            // No metric explains the block, so none is named.
+            result.limiting_metric = None;
+            result.remaining_ratio = None;
+        }
+        result.status = AssessmentStatus::Exhausted;
+        result.available_again_at = None;
+    }
+    result
+}
+
+fn assess_metrics(metrics: &[UsageMetric], low_threshold: f64) -> Assessment {
     let counted = metrics
         .iter()
         .filter(|metric| metric.tier == MetricTier::Primary && !metric.fallback);
@@ -121,7 +143,7 @@ pub fn assess(metrics: &[UsageMetric], low_threshold: f64) -> Assessment {
             AssessmentStatus::Available
         };
         result.limiting_metric = Some(id.to_owned());
-        result.remaining_ratio = Some(ratio);
+        result.remaining_ratio = Some(round_ratio(ratio));
         return result;
     }
 
@@ -144,13 +166,14 @@ fn quota_headroom(metric: &UsageMetric) -> Option<Headroom> {
         return Some(Headroom::Exhausted(metric.resets_at, limit.map(|_| 0.0)));
     }
     Some(match limit {
-        Some(limit) => Headroom::Ratio(round_ratio(remaining / limit)),
+        Some(limit) => Headroom::Ratio((remaining / limit).clamp(0.0, 1.0)),
         None => Headroom::Positive,
     })
 }
 
-/// Rounds to four decimal places so float noise from subtracting amounts does
-/// not leak into reports. A quota with any budget left never rounds to zero.
+/// Rounds a ratio for output to four decimal places so float noise from
+/// subtracting amounts does not leak into reports. Status decisions use the
+/// unrounded ratio. A quota with any budget left never rounds to zero.
 fn round_ratio(ratio: f64) -> f64 {
     ((ratio.clamp(0.0, 1.0) * 10_000.0).round() / 10_000.0).max(0.0001)
 }
@@ -201,7 +224,7 @@ mod tests {
     }
 
     fn assess_default(metrics: &[UsageMetric]) -> Assessment {
-        assess(metrics, DEFAULT_LOW_THRESHOLD)
+        assess(metrics, None, DEFAULT_LOW_THRESHOLD)
     }
 
     #[test]
@@ -284,6 +307,48 @@ mod tests {
         let result = assess_default(&[nearly_spent]);
         assert_eq!(result.status, AssessmentStatus::Low);
         assert_eq!(result.remaining_ratio, Some(0.0001));
+    }
+
+    #[test]
+    fn the_threshold_compares_the_unrounded_ratio() {
+        let budget = UsageMetric {
+            limit: Some(100_000.0),
+            ..quota("budget", "usd", None, Some(19_996.0))
+        };
+        let result = assess_default(&[budget]);
+        assert_eq!(result.status, AssessmentStatus::Low);
+        assert_eq!(result.remaining_ratio, Some(0.2));
+    }
+
+    #[test]
+    fn an_account_the_provider_reports_unavailable_is_exhausted() {
+        let balances = [valued("balance-usd", MetricKind::Balance, "usd", 5.0)];
+        assert_eq!(
+            assess(&balances, Some(false), DEFAULT_LOW_THRESHOLD),
+            Assessment {
+                status: AssessmentStatus::Exhausted,
+                limiting_metric: None,
+                remaining_ratio: None,
+                available_again_at: None,
+                low_threshold: DEFAULT_LOW_THRESHOLD,
+            }
+        );
+        assert_eq!(
+            assess(&balances, Some(true), DEFAULT_LOW_THRESHOLD).status,
+            AssessmentStatus::Available
+        );
+        assert_eq!(
+            assess(&[], Some(false), DEFAULT_LOW_THRESHOLD).status,
+            AssessmentStatus::Exhausted
+        );
+
+        // An exhausted metric still names itself, but its reset cannot be
+        // trusted to restore access.
+        let window = percent("five-hour", 100.0, Some(at(1)));
+        let result = assess(&[window], Some(false), DEFAULT_LOW_THRESHOLD);
+        assert_eq!(result.status, AssessmentStatus::Exhausted);
+        assert_eq!(result.limiting_metric.as_deref(), Some("five-hour"));
+        assert_eq!(result.available_again_at, None);
     }
 
     #[test]

@@ -86,7 +86,10 @@ fn tracker_header(tracker: &Value) -> String {
     };
     match text(assessment, "status") {
         Some("low") => match number(assessment, "remaining_ratio") {
-            Some(ratio) => format!("{id} (low, {} left):", fmt_share(ratio)),
+            Some(ratio) => {
+                let threshold = number(assessment, "low_threshold").unwrap_or(1.0);
+                format!("{id} (low, {} left):", fmt_share(ratio, threshold))
+            }
             None => format!("{id} (low):"),
         },
         Some("exhausted") => match text(assessment, "available_again_at") {
@@ -105,15 +108,16 @@ fn tracker_header(tracker: &Value) -> String {
     }
 }
 
-/// A remaining ratio as a whole percentage, rounded down so a tracker below
-/// the low threshold never reads as being at it.
-fn fmt_share(ratio: f64) -> String {
+/// A low tracker's remaining ratio as a whole percentage, rounded down and
+/// kept below `threshold` so a tracker below the low threshold never reads as
+/// being at it, even when the reported ratio was rounded up to it.
+fn fmt_share(ratio: f64, threshold: f64) -> String {
     let percent = (ratio * 100.0).clamp(0.0, 100.0);
     if percent > 0.0 && percent < 1.0 {
-        "<1%".into()
-    } else {
-        format!("{}%", percent.floor() as u32)
+        return "<1%".into();
     }
+    let below_threshold = ((threshold * 100.0).ceil() - 1.0).max(0.0);
+    format!("{}%", percent.floor().min(below_threshold) as u32)
 }
 
 fn metric_lines(metric: &Value, observed_at: Option<&str>) -> Vec<String> {
@@ -151,6 +155,15 @@ fn metric_lines(metric: &Value, observed_at: Option<&str>) -> Vec<String> {
             fmt_amount(limit, unit),
             unit_suffix(unit, limit)
         ));
+    }
+    if lines.is_empty()
+        && metric
+            .get("attributes")
+            .and_then(|attributes| attributes.get("unlimited"))
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        lines.push("unlimited".into());
     }
     if let Some(resets_at) = text(metric, "resets_at") {
         let mut line = format!("resets_at: {}", fmt_timestamp(resets_at));
@@ -649,11 +662,31 @@ mod tests {
     }
 
     #[test]
+    fn usage_renders_unlimited_quotas() {
+        let data = json!({"trackers": [{
+            "id": "copilot-work",
+            "metrics": [{
+                "id": "premium-interactions",
+                "label": "Premium interactions",
+                "kind": "quota",
+                "unit": "request",
+                "resets_at": "2026-10-01T00:00:00Z",
+                "attributes": {"unlimited": true}
+            }]
+        }]});
+        assert_eq!(
+            render(&envelope("usage", data)).stdout,
+            "copilot-work:\n    unlimited\n    resets_at: 2026-10-01 00:00:00Z"
+        );
+    }
+
+    #[test]
     fn shares_round_down() {
-        assert_eq!(fmt_share(0.199), "19%");
-        assert_eq!(fmt_share(0.004), "<1%");
-        assert_eq!(fmt_share(0.0), "0%");
-        assert_eq!(fmt_share(1.0), "100%");
+        assert_eq!(fmt_share(0.199, 0.2), "19%");
+        assert_eq!(fmt_share(0.2, 0.2), "19%");
+        assert_eq!(fmt_share(0.12, 0.2), "12%");
+        assert_eq!(fmt_share(0.004, 0.2), "<1%");
+        assert_eq!(fmt_share(0.0, 0.2), "0%");
     }
 
     #[test]

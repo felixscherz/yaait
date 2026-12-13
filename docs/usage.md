@@ -88,15 +88,23 @@ The rules:
 - Balances count together: they are exhausted only when every balance is zero
   or less. A positive balance makes a tracker `available` with a `null` ratio.
   Balances have no limit, so a balance alone never makes a tracker `low`.
-- Spend counters and other metrics without a budget do not count.
+- Spend counters, quotas whose remaining amount is unknown, and quotas the
+  provider marks `unlimited` do not count.
 - If any counted metric is exhausted, the tracker is `exhausted`. It is
   available again when the last of those metrics resets; if any of them has no
   known reset, `available_again_at` is `null`.
+- If the provider reports that the account cannot take requests, such as
+  DeepSeek's `is_available: false`, the tracker is `exhausted` with a `null`
+  `available_again_at`. `limiting_metric` is `null` unless a counted metric is
+  exhausted too.
 - Otherwise the counted quota with the lowest ratio is the limiting metric. The
-  tracker is `low` when that ratio is below `low_threshold` (0.2), else
-  `available`. A tracker with only positive balances is `available`.
-- If no metric counts, the status is `unknown`. Missing data never makes a
-  tracker `available`.
+  tracker is `low` when that ratio, before rounding, is below `low_threshold`
+  (0.2), else `available`. A tracker with only positive balances is
+  `available`.
+- If no metric counts, the status is `unknown`. A metric with unknown budget
+  is skipped rather than treated as available, so the status rests on the
+  primary metrics whose budget is known. When none is known, the tracker is
+  `unknown`.
 
 ## Automated setup
 

@@ -371,6 +371,7 @@ fn parse_report(payload: Value) -> Result<UsageReport, TrackerError> {
         None
     };
     Ok(UsageReport {
+        accepts_requests: None,
         observed_at: Utc::now(),
         identity,
         metrics,

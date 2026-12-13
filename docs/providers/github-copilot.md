@@ -21,3 +21,8 @@ printf '%s' '{"token":"…","enterprise_url":"https://octocorp.ghe.com"}' | \
 
 Give each subscription its own tracker ID. The default report shows premium
 interaction quota; `--details` also shows chat request quota.
+
+Plans with an unlimited quota report it as `unlimited` in the human report.
+JSON leaves `remaining` and `limit` out and sets the metric attribute
+`"unlimited": true`. The tracker's
+[assessment](../usage.md#assessment) is then `unknown`, not `exhausted`.

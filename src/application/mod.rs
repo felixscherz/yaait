@@ -480,6 +480,7 @@ mod tests {
                 public_settings: Map::new(),
                 secrets,
                 initial_report: Some(UsageReport {
+                    accepts_requests: None,
                     observed_at: Utc::now(),
                     identity: None,
                     metrics: vec![],
@@ -498,6 +499,7 @@ mod tests {
                 return Err(TrackerError::new("authentication_failed", "token rejected"));
             }
             Ok(UsageReport {
+                accepts_requests: None,
                 observed_at: Utc::now(),
                 identity: None,
                 metrics: vec![

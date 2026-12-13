@@ -1,6 +1,7 @@
 use std::{fs, path::PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::UsageReport;
@@ -11,6 +12,26 @@ use super::registry::{set_private_dir, set_private_file};
 pub const DEFAULT_CACHE_TTL: Duration = Duration::minutes(5);
 
 const CACHE_FILE: &str = "usage.json";
+
+/// Version of the cache entry format. Bump it whenever the meaning of a
+/// cached report changes, so entries written by older versions, whose missing
+/// fields would deserialize to misleading defaults, become cache misses.
+///
+/// Version 1 added `fallback` metrics and `accepts_requests`. Entries from
+/// before versioning are bare reports and also miss.
+const CACHE_FORMAT_VERSION: u32 = 1;
+
+#[derive(Serialize)]
+struct EntryRef<'a> {
+    format_version: u32,
+    report: &'a UsageReport,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    format_version: u32,
+    report: UsageReport,
+}
 
 /// File-backed cache for one tracker's usage report.
 ///
@@ -29,10 +50,15 @@ impl ReportCache {
         }
     }
 
-    /// Returns the cached report when it exists and was observed within `ttl`.
+    /// Returns the cached report when it exists, was written in the current
+    /// cache format, and was observed within `ttl`.
     pub fn fresh(&self, ttl: Duration, now: DateTime<Utc>) -> Option<UsageReport> {
         let bytes = fs::read(&self.path).ok()?;
-        let report: UsageReport = serde_json::from_slice(&bytes).ok()?;
+        let entry: Entry = serde_json::from_slice(&bytes).ok()?;
+        if entry.format_version != CACHE_FORMAT_VERSION {
+            return None;
+        }
+        let report = entry.report;
         (now.signed_duration_since(report.observed_at) <= ttl).then_some(report)
     }
 
@@ -48,7 +74,11 @@ impl ReportCache {
         let Ok(mut temp) = NamedTempFile::new_in(parent) else {
             return;
         };
-        if serde_json::to_writer(temp.as_file_mut(), report).is_err()
+        let entry = EntryRef {
+            format_version: CACHE_FORMAT_VERSION,
+            report,
+        };
+        if serde_json::to_writer(temp.as_file_mut(), &entry).is_err()
             || temp.as_file().sync_all().is_err()
         {
             return;
@@ -67,6 +97,7 @@ mod tests {
 
     fn report(observed_at: DateTime<Utc>) -> UsageReport {
         UsageReport {
+            accepts_requests: None,
             observed_at,
             identity: None,
             metrics: Vec::new(),
@@ -95,6 +126,29 @@ mod tests {
         assert_eq!(
             cache.fresh(DEFAULT_CACHE_TTL, observed_at + Duration::minutes(6)),
             None
+        );
+    }
+
+    #[test]
+    fn entries_from_another_cache_format_are_a_miss() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = ReportCache::new(temp.path());
+        let observed_at = Utc::now();
+        let bare = serde_json::to_vec(&report(observed_at)).unwrap();
+        fs::write(temp.path().join(CACHE_FILE), bare).unwrap();
+        assert_eq!(cache.fresh(DEFAULT_CACHE_TTL, observed_at), None);
+
+        let future = serde_json::json!({
+            "format_version": CACHE_FORMAT_VERSION + 1,
+            "report": report(observed_at),
+        });
+        fs::write(temp.path().join(CACHE_FILE), future.to_string()).unwrap();
+        assert_eq!(cache.fresh(DEFAULT_CACHE_TTL, observed_at), None);
+
+        cache.store(&report(observed_at));
+        assert_eq!(
+            cache.fresh(DEFAULT_CACHE_TTL, observed_at),
+            Some(report(observed_at))
         );
     }
 

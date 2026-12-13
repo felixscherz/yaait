@@ -304,6 +304,7 @@ fn into_report(payload: Payload) -> Result<UsageReport, TrackerError> {
         attributes.insert("is_free_tier".into(), Value::Bool(free));
     }
     Ok(UsageReport {
+        accepts_requests: None,
         observed_at: Utc::now(),
         identity,
         metrics,

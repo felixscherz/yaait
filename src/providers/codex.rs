@@ -361,6 +361,7 @@ fn parse_report(payload: Value) -> Result<UsageReport, TrackerError> {
         }
     }
     Ok(UsageReport {
+        accepts_requests: None,
         observed_at: Utc::now(),
         identity: payload
             .get("plan_type")

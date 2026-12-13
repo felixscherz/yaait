@@ -261,6 +261,7 @@ fn into_report(payload: Payload, region: Region) -> Result<UsageReport, TrackerE
         }
     }
     Ok(UsageReport {
+        accepts_requests: None,
         observed_at: Utc::now(),
         identity: None,
         metrics,

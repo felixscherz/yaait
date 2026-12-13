@@ -267,6 +267,8 @@ struct QuotaSnapshot {
     remaining: Option<f64>,
     entitlement: Option<f64>,
     percent_remaining: Option<f64>,
+    #[serde(default)]
+    unlimited: bool,
 }
 
 impl CopilotResponse {
@@ -288,6 +290,7 @@ impl CopilotResponse {
         })
         .collect();
         UsageReport {
+            accepts_requests: None,
             observed_at: Utc::now(),
             identity: self.copilot_plan.map(|plan| crate::Identity {
                 account: None,
@@ -307,9 +310,26 @@ fn quota_metric(
     resets_at: Option<DateTime<Utc>>,
 ) -> UsageMetric {
     let mut attributes = Map::new();
+    if snapshot.unlimited {
+        // Unlimited quotas report zero entitlement and remaining. Those are not
+        // real amounts, so the budget is left unknown instead of exhausted.
+        attributes.insert("unlimited".into(), Value::Bool(true));
+    }
     if let Some(percent) = snapshot.percent_remaining {
         attributes.insert("percent_remaining".into(), Value::from(percent));
     }
+    let (remaining, limit) = if snapshot.unlimited {
+        (None, None)
+    } else {
+        (
+            snapshot.remaining,
+            // GitHub uses zero to represent plans with no entitlement for this
+            // quota. The core schema requires any reported limit to be positive,
+            // while a quota containing only `remaining: 0` is still valid and
+            // useful.
+            snapshot.entitlement.filter(|limit| *limit != 0.0),
+        )
+    };
     UsageMetric {
         id: id.into(),
         label: label.into(),
@@ -322,11 +342,8 @@ fn quota_metric(
         fallback: false,
         unit: "request".into(),
         used: None,
-        remaining: snapshot.remaining,
-        // GitHub uses zero to represent plans with no entitlement for this quota.
-        // The core schema requires any reported limit to be positive, while a
-        // quota containing only `remaining: 0` is still valid and useful.
-        limit: snapshot.entitlement.filter(|limit| *limit != 0.0),
+        remaining,
+        limit,
         value: None,
         period: Some("month".into()),
         resets_at,
@@ -376,6 +393,29 @@ mod tests {
         assert_eq!(report.metrics[1].remaining, Some(0.0));
         assert_eq!(report.metrics[1].limit, None);
         crate::validate_report(&report).unwrap();
+    }
+
+    #[test]
+    fn unlimited_quotas_are_unknown_rather_than_exhausted() {
+        let payload: CopilotResponse = serde_json::from_value(serde_json::json!({
+            "copilot_plan": "enterprise",
+            "quota_reset_date": "2026-10-01",
+            "quota_snapshots": {
+                "chat": {"remaining": 0, "entitlement": 0, "percent_remaining": 100, "unlimited": true},
+                "premium_interactions": {"remaining": 0, "entitlement": 0, "percent_remaining": 100, "unlimited": true}
+            }
+        }))
+        .unwrap();
+        let report = payload.into_report();
+        crate::validate_report(&report).unwrap();
+        let premium = &report.metrics[1];
+        assert_eq!(premium.id, "premium-interactions");
+        assert_eq!(premium.remaining, None);
+        assert_eq!(premium.limit, None);
+        assert_eq!(premium.used, None);
+        assert_eq!(premium.attributes["unlimited"], true);
+        let assessment = crate::assess(&report.metrics, None, 0.2);
+        assert_eq!(assessment.status, crate::AssessmentStatus::Unknown);
     }
 
     #[test]
