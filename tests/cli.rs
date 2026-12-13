@@ -640,3 +640,90 @@ fn litellm_without_a_budget_shows_spend_in_human_and_json_usage() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn litellm_setup_accepts_a_key_whose_budget_is_exceeded() {
+    use httpmock::{Method::GET, MockServer};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(GET)
+            .path("/key/info")
+            .header("authorization", "Bearer sk-exhausted");
+        then.status(422).json_body(serde_json::json!({"error": {
+            "type": "budget_exceeded",
+            "message": "Budget has been exceeded! TeamMember=sk-exhausted Current cost: 41.5, Max budget: 40.0"
+        }}));
+    });
+    server.mock(|when, then| {
+        when.method(GET)
+            .path("/key/info")
+            .header("authorization", "Bearer sk-active");
+        then.status(200).json_body(serde_json::json!({"info": {
+            "user_id": "user-7", "spend": 2.0, "max_budget": 10.0
+        }}));
+    });
+    server.mock(|when, then| {
+        when.method(GET)
+            .path("/user/daily/activity/aggregated")
+            .header("authorization", "Bearer sk-active");
+        then.status(200)
+            .json_body(serde_json::json!({"metadata": {"total_spend": 2.0}}));
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    for (id, token) in [
+        ("litellm-exhausted", "sk-exhausted"),
+        ("litellm-active", "sk-active"),
+    ] {
+        let mut child = yaait_in(home.path())
+            .args(["--format", "json", "add", "--provider", "litellm"])
+            .args(["--input", "-", id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = serde_json::json!({"base_url": server.base_url(), "token": token});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.contains(token));
+        let response: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(response["ok"], true);
+    }
+
+    let output = yaait_in(home.path())
+        .args(["--format", "json", "usage"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["partial"], false);
+    let trackers = response["data"]["trackers"].as_array().unwrap();
+    assert_eq!(trackers.len(), 2);
+    let exhausted = trackers
+        .iter()
+        .find(|t| t["id"] == "litellm-exhausted")
+        .unwrap();
+    assert_eq!(exhausted["metrics"][0]["remaining"], 0.0);
+    assert_eq!(exhausted["metrics"][0]["used"], 41.5);
+    let active = trackers
+        .iter()
+        .find(|t| t["id"] == "litellm-active")
+        .unwrap();
+    assert_eq!(active["metrics"][0]["remaining"], 8.0);
+}

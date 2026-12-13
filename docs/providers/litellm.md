@@ -20,6 +20,9 @@ none. Without either budget, it shows spend since the start of the calendar
 month instead. Detailed counters cover the reporting window.
 If the monthly spend total is unavailable, the default view falls back to spend
 for the configured reporting window; remaining budget stays unknown.
+When the proxy rejects requests because the key or user budget is spent, the
+default view shows the budget with zero remaining. Setup accepts such a key;
+it stores the user, key alias, and team only if LiteLLM still returned them.
 URLs without a scheme use HTTPS. Include `http://` for a local plaintext
 proxy. The virtual key must be able to read key information, user information,
 and aggregated spend. Some deployments require the `get_spend_routes`
