@@ -31,6 +31,8 @@ pub fn render_with(envelope: &Envelope, options: Options) -> Rendered {
             }
         }
         "check" => render_check(&envelope.data),
+        // A failed command has no data; its errors go to stderr.
+        "history" if envelope.data.is_null() => String::new(),
         "history" => render_history(&envelope.data),
         "list" => render_tracker_list(&envelope.data),
         "show" => render_tracker_detail(&envelope.data),

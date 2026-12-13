@@ -67,7 +67,9 @@ pub struct HistoryRequest {
     pub metrics: Vec<String>,
     /// Every metric instead of only primary ones. `metrics` overrides it.
     pub details: bool,
-    pub since: TimeBound,
+    /// `None` means [`DEFAULT_HISTORY_SINCE`](crate::DEFAULT_HISTORY_SINCE)
+    /// before `until`, or before now.
+    pub since: Option<TimeBound>,
     pub until: Option<TimeBound>,
     pub limit: usize,
 }
@@ -78,7 +80,7 @@ impl Default for HistoryRequest {
             trackers: Vec::new(),
             metrics: Vec::new(),
             details: false,
-            since: TimeBound::Ago(crate::DEFAULT_HISTORY_SINCE),
+            since: None,
             until: None,
             limit: crate::DEFAULT_HISTORY_LIMIT,
         }
@@ -232,7 +234,8 @@ impl App {
                     .tracker(request.id.to_string())
                     .provider(request.provider.to_string())
             })?;
-        if let Some(report) = &prepared.initial_report {
+        let initial_report = prepared.initial_report.map(normalize_report);
+        if let Some(report) = &initial_report {
             validate_report(report)?;
         }
         let now = (self.clock)();
@@ -250,9 +253,21 @@ impl App {
         };
         self.registry.add(&manifest, &prepared.secrets)?;
         let mut warnings = Vec::new();
-        if let Some(report) = prepared.initial_report {
+        // A new tracker never inherits history left behind by an earlier
+        // tracker with the same ID, for example when `remove` could not
+        // delete it.
+        let history_cleared = match self.history.remove_tracker(&manifest.id) {
+            Ok(()) => true,
+            Err(error) => {
+                warnings.push(history_warning(error).tracker(manifest.id.to_string()));
+                false
+            }
+        };
+        if let Some(report) = initial_report {
             crate::ReportCache::new(context.cache_dir).store(&report, manifest.updated_at);
-            warnings.extend(self.record_initial_report(&manifest, report));
+            if history_cleared {
+                warnings.extend(self.record_initial_report(&manifest, report));
+            }
         }
         Ok(ServiceResult {
             data: TrackerData {
@@ -320,14 +335,15 @@ impl App {
                     .tracker(id.to_string())
                     .provider(manifest.provider.to_string())
             })?;
-        if let Some(report) = &prepared.initial_report {
+        let initial_report = prepared.initial_report.map(normalize_report);
+        if let Some(report) = &initial_report {
             validate_report(report)?;
         }
         manifest.settings = prepared.public_settings;
         manifest.updated_at = (self.clock)();
         self.registry.replace_setup(&manifest, &prepared.secrets)?;
         let mut warnings = Vec::new();
-        if let Some(report) = prepared.initial_report {
+        if let Some(report) = initial_report {
             crate::ReportCache::new(context.cache_dir).store(&report, manifest.updated_at);
             warnings.extend(self.record_initial_report(&manifest, report));
         }
@@ -446,24 +462,37 @@ impl App {
                 {
                     return (Some(finish(report, true, false)), None, None);
                 }
-                let result = async {
-                    let provider = self.ensure_provider(&tracker)?;
-                    let credentials = self.registry.load_secrets(&id)?;
-                    let context = TrackerContext {
-                        tracker: tracker.clone(),
-                        data_dir: self.registry.paths().tracker_data(&id),
-                        cache_dir: self.registry.paths().tracker_cache(&id),
-                        credentials,
-                        http: self.http.clone(),
-                    };
-                    let report = provider.collect(&context).await?;
-                    validate_report(&report)?;
-                    cache.store(&report, generation);
-                    Ok::<UsageReport, TrackerError>(report)
-                };
-                let result = match tokio::time::timeout(self.config.tracker_timeout, result).await {
-                    Ok(result) => result,
-                    Err(_) => Err(TrackerError::new("timeout", "tracker request timed out")),
+                // Errors before the provider is asked, such as missing
+                // credentials, are not fetch failures and stay out of the
+                // history.
+                let prepared = self
+                    .ensure_provider(&tracker)
+                    .and_then(|provider| Ok((provider.clone(), self.registry.load_secrets(&id)?)));
+                let result = match prepared {
+                    Err(error) => Err((error, false)),
+                    Ok((provider, credentials)) => {
+                        let context = TrackerContext {
+                            tracker: tracker.clone(),
+                            data_dir: self.registry.paths().tracker_data(&id),
+                            cache_dir: self.registry.paths().tracker_cache(&id),
+                            credentials,
+                            http: self.http.clone(),
+                        };
+                        let fetch = async {
+                            let report = normalize_report(provider.collect(&context).await?);
+                            validate_report(&report)?;
+                            cache.store(&report, generation);
+                            Ok::<UsageReport, TrackerError>(report)
+                        };
+                        match tokio::time::timeout(self.config.tracker_timeout, fetch).await {
+                            Ok(Ok(report)) => Ok(report),
+                            Ok(Err(error)) => Err((error, true)),
+                            Err(_) => Err((
+                                TrackerError::new("timeout", "tracker request timed out"),
+                                true,
+                            )),
+                        }
+                    }
                 };
                 match result {
                     Ok(report) => {
@@ -475,7 +504,7 @@ impl App {
                         };
                         (Some(finish(report, false, false)), None, Some(event))
                     }
-                    Err(error) => {
+                    Err((error, fetched)) => {
                         // A failed or invalid fetch leaves the cache alone, so
                         // the last good report can stand in, marked stale, next
                         // to the error.
@@ -488,16 +517,16 @@ impl App {
                             })
                             .filter(|report| validate_report(report).is_ok())
                             .map(|report| finish(report, true, true));
-                        let event = HistoryEvent::Failure {
+                        let event = fetched.then(|| HistoryEvent::Failure {
                             tracker_id: id.clone(),
                             provider: provider_id.clone(),
                             attempted_at: now,
                             code: error.code.clone(),
-                        };
+                        });
                         let error = error
                             .tracker(id.to_string())
                             .provider(provider_id.to_string());
-                        (fallback, Some(error), Some(event))
+                        (fallback, Some(error), event)
                     }
                 }
             });
@@ -594,8 +623,11 @@ impl App {
             requested.into_iter().collect()
         };
         let now = (self.clock)();
-        let since = request.since.resolve(now);
         let until = request.until.map(|until| until.resolve(now));
+        let since = match request.since {
+            Some(since) => since.resolve(now),
+            None => until.unwrap_or(now) - crate::DEFAULT_HISTORY_SINCE,
+        };
         if until.is_some_and(|until| until < since) {
             return Err(TrackerError::invalid("--until must not be before --since"));
         }
@@ -640,6 +672,17 @@ impl App {
                 .provider(tracker.provider.to_string())
         })
     }
+}
+
+/// Truncates a fetched report's timestamps to the microseconds the history
+/// stores, once, so usage output, the cache, and history agree exactly.
+fn normalize_report(mut report: UsageReport) -> UsageReport {
+    use chrono::SubsecRound;
+    report.observed_at = report.observed_at.trunc_subsecs(6);
+    for metric in &mut report.metrics {
+        metric.resets_at = metric.resets_at.map(|at| at.trunc_subsecs(6));
+    }
+    report
 }
 
 /// A history problem as a warning: the command itself succeeded.
@@ -744,7 +787,8 @@ mod tests {
     fn fake_report() -> UsageReport {
         UsageReport {
             accepts_requests: None,
-            observed_at: Utc::now(),
+            // Sub-microsecond digits, which the application truncates.
+            observed_at: Utc::now() + chrono::Duration::nanoseconds(123),
             identity: None,
             metrics: vec![
                 UsageMetric {
@@ -1263,6 +1307,156 @@ mod tests {
             .code,
             "tracker_not_found"
         );
+    }
+
+    #[tokio::test]
+    async fn a_readded_tracker_does_not_inherit_old_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let mut app = App::new(registry.clone()).unwrap();
+        app.register_provider(Arc::new(FakeProvider::default()));
+        // History left behind by an earlier "work", for example because
+        // `remove` could not delete it.
+        let leftover = HistoryEvent::Observation {
+            tracker_id: "work".parse().unwrap(),
+            provider: "fake".parse().unwrap(),
+            generation: Utc::now() - chrono::Duration::days(1),
+            report: fake_report(),
+        };
+        let failure = HistoryEvent::Failure {
+            tracker_id: "work".parse().unwrap(),
+            provider: "fake".parse().unwrap(),
+            attempted_at: Utc::now(),
+            code: "timeout".into(),
+        };
+        app.history
+            .record(&[leftover, failure], Utc::now())
+            .unwrap();
+        add_good(&app, "personal").await;
+        add_good(&app, "work").await;
+        let data = app.history(history_request(true)).unwrap().data;
+        let generation = registry
+            .load_manifest(&"work".parse().unwrap())
+            .unwrap()
+            .updated_at;
+        let work: Vec<_> = data
+            .observations
+            .iter()
+            .filter(|o| o.tracker_id == "work")
+            .collect();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].tracker_generation, Some(generation));
+        assert!(data.failures.is_empty());
+        assert_eq!(
+            data.observations
+                .iter()
+                .filter(|o| o.tracker_id == "personal")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn fetched_timestamps_are_truncated_to_microseconds_everywhere() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let mut app = App::new(registry.clone()).unwrap();
+        app.register_provider(Arc::new(FakeProvider::default()));
+        add_good(&app, "personal").await;
+        add_good(&app, "work").await;
+        let result = app
+            .usage(&[], max_age(chrono::Duration::zero()))
+            .await
+            .unwrap();
+        let data = app
+            .history(HistoryRequest {
+                limit: 2,
+                ..history_request(true)
+            })
+            .unwrap()
+            .data;
+        for report in &result.data.trackers {
+            assert_eq!(report.observed_at.timestamp_subsec_nanos() % 1_000, 0);
+            let recorded = data
+                .observations
+                .iter()
+                .find(|o| o.tracker_id == report.id.as_str())
+                .unwrap();
+            assert_eq!(recorded.observed_at, report.observed_at);
+            let cached = crate::ReportCache::new(registry.paths().tracker_cache(&report.id))
+                .load(
+                    registry.load_manifest(&report.id).unwrap().updated_at,
+                    Utc::now(),
+                )
+                .unwrap();
+            assert_eq!(cached.observed_at, report.observed_at);
+        }
+    }
+
+    #[tokio::test]
+    async fn until_alone_looks_back_seven_days_from_until() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let provider = Arc::new(FakeProvider::default());
+        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::zero()));
+        let app = app_with_offset(registry, provider, offset.clone());
+        add_good(&app, "personal").await;
+        add_good(&app, "work").await;
+        let recorded = Utc::now();
+        // A month later, the default window no longer reaches the reports.
+        *offset.lock().unwrap() = chrono::Duration::days(30);
+        assert!(
+            app.history(HistoryRequest::default())
+                .unwrap()
+                .data
+                .observations
+                .is_empty()
+        );
+        let until = TimeBound::At(recorded + chrono::Duration::days(1));
+        let data = app
+            .history(HistoryRequest {
+                until: Some(until),
+                ..HistoryRequest::default()
+            })
+            .unwrap()
+            .data;
+        assert_eq!(data.observations.len(), 2);
+        // Eight days after them, they are out of the window again.
+        let data = app
+            .history(HistoryRequest {
+                until: Some(TimeBound::At(recorded + chrono::Duration::days(8))),
+                ..HistoryRequest::default()
+            })
+            .unwrap()
+            .data;
+        assert!(data.observations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn errors_before_the_fetch_are_not_recorded_as_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let provider = Arc::new(FakeProvider::default());
+        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::zero()));
+        let app = app_with_offset(registry.clone(), provider.clone(), offset);
+        add_good(&app, "personal").await;
+        add_good(&app, "work").await;
+        std::fs::remove_file(
+            registry
+                .paths()
+                .tracker_data(&"work".parse().unwrap())
+                .join("credentials.json"),
+        )
+        .unwrap();
+        let result = app
+            .usage(&[], max_age(chrono::Duration::zero()))
+            .await
+            .unwrap();
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].tracker_id.as_deref(), Some("work"));
+        assert_eq!(*provider.fetches.lock().unwrap(), 1);
+        let data = app.history(history_request(true)).unwrap().data;
+        assert!(data.failures.is_empty(), "{:?}", data.failures);
     }
 
     #[tokio::test]

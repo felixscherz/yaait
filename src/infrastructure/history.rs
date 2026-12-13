@@ -106,7 +106,7 @@ impl HistoryStore {
         if events.is_empty() {
             return Ok(());
         }
-        let mut connection = self.open()?;
+        let mut connection = self.open(Access::Write)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(unavailable)?;
@@ -204,7 +204,7 @@ impl HistoryStore {
         if !self.exists()? {
             return Ok(());
         }
-        let mut connection = self.open()?;
+        let mut connection = self.open(Access::Write)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(unavailable)?;
@@ -229,7 +229,7 @@ impl HistoryStore {
         if query.trackers.is_empty() || query.limit == 0 || !self.exists()? {
             return Ok(HistoryData::default());
         }
-        let connection = self.open()?;
+        let connection = self.open(Access::Read)?;
         let trackers: Vec<&str> = query.trackers.iter().map(TrackerId::as_str).collect();
         let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
         // Shared leading parameters: the trackers, then the time bounds.
@@ -275,10 +275,8 @@ impl HistoryStore {
                     HistoryObservation {
                         tracker_id: row.get(1)?,
                         provider: row.get(2)?,
-                        tracker_generation: row
-                            .get::<_, Option<String>>(3)?
-                            .and_then(|raw| parse_timestamp(&raw)),
-                        observed_at: parse_timestamp(&row.get::<_, String>(4)?).unwrap_or_default(),
+                        tracker_generation: optional_time(row, 3)?,
+                        observed_at: time(row, 4)?,
                         identity: identity(row.get(5)?, row.get(6)?, row.get(7)?),
                         metrics: Vec::new(),
                     },
@@ -323,9 +321,7 @@ impl HistoryStore {
                         limit: row.get(6)?,
                         value: row.get(7)?,
                         period: row.get(8)?,
-                        resets_at: row
-                            .get::<_, Option<String>>(9)?
-                            .and_then(|raw| parse_timestamp(&raw)),
+                        resets_at: optional_time(row, 9)?,
                     })
                 })
                 .map_err(unavailable)?
@@ -352,7 +348,7 @@ impl HistoryStore {
                 Ok(HistoryFailure {
                     tracker_id: row.get(0)?,
                     provider: row.get(1)?,
-                    attempted_at: parse_timestamp(&row.get::<_, String>(2)?).unwrap_or_default(),
+                    attempted_at: time(row, 2)?,
                     code: row.get(3)?,
                 })
             })
@@ -378,7 +374,7 @@ impl HistoryStore {
 
     /// Opens the database, creating it owner-only if needed, and migrates it
     /// to the current schema.
-    fn open(&self) -> Result<Connection, TrackerError> {
+    fn open(&self, access: Access) -> Result<Connection, TrackerError> {
         let parent = self
             .path
             .parent()
@@ -426,7 +422,7 @@ impl HistoryStore {
             .pragma_update(None, "foreign_keys", true)
             .map_err(unavailable)?;
         enable_wal(&connection)?;
-        migrate(&mut connection)?;
+        migrate(&mut connection, access)?;
         Ok(connection)
     }
 }
@@ -459,7 +455,15 @@ fn enable_wal(connection: &Connection) -> Result<(), TrackerError> {
     }
 }
 
-fn migrate(connection: &mut Connection) -> Result<(), TrackerError> {
+/// What a connection is opened for. A newer yaait only adds to the schema,
+/// so this version can still read a newer database, but must not write to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
+fn migrate(connection: &mut Connection, access: Access) -> Result<(), TrackerError> {
     let version = |connection: &Connection| -> Result<i64, TrackerError> {
         connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -470,6 +474,9 @@ fn migrate(connection: &mut Connection) -> Result<(), TrackerError> {
         return Ok(());
     }
     if current > HISTORY_SCHEMA_VERSION {
+        if access == Access::Read {
+            return Ok(());
+        }
         return Err(TrackerError::new(
             "history_unavailable",
             "usage history was written by a newer yaait version",
@@ -519,10 +526,26 @@ fn timestamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
+/// A stored timestamp. One that doesn't parse is an error, never a made-up
+/// time.
+fn time(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<DateTime<Utc>> {
+    let raw: String = row.get(index)?;
+    DateTime::parse_from_rfc3339(&raw)
         .map(|at| at.with_timezone(&Utc))
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
+fn optional_time(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<DateTime<Utc>>> {
+    match row.get_ref(index)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        _ => time(row, index).map(Some),
+    }
 }
 
 fn enum_text<T: serde::Serialize>(value: &T) -> String {
@@ -647,7 +670,7 @@ mod tests {
         store
             .record(&[observation("claude-work", Utc::now())], Utc::now())
             .unwrap();
-        let connection = store.open().unwrap();
+        let connection = store.open(Access::Write).unwrap();
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
@@ -661,7 +684,7 @@ mod tests {
             .unwrap();
         assert!(foreign_keys);
         drop(connection);
-        store.open().unwrap();
+        store.open(Access::Write).unwrap();
         assert_eq!(count(&store, "observations"), 1);
 
         #[cfg(unix)]
@@ -685,6 +708,48 @@ mod tests {
         let error = store
             .record(&[failure("claude-work", Utc::now())], Utc::now())
             .unwrap_err();
+        assert_eq!(error.code, "history_unavailable");
+        assert_eq!(
+            store
+                .remove_tracker(&"claude-work".parse().unwrap())
+                .unwrap_err()
+                .code,
+            "history_unavailable"
+        );
+        // Newer schemas only add, so it can still be read.
+        let data = store.query(&query(&["claude-work"])).unwrap();
+        assert_eq!(data.failures.len(), 1);
+    }
+
+    #[test]
+    fn an_unparseable_stored_timestamp_is_an_error() {
+        let (_temp, store) = store();
+        let base = at("2026-12-13T12:00:00Z");
+        store
+            .record(
+                &[
+                    observation("claude-work", base),
+                    failure("claude-work", base),
+                ],
+                base,
+            )
+            .unwrap();
+        let connection = Connection::open(store.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE fetch_failures SET attempted_at = '2026-12-13Tgarbage'",
+                [],
+            )
+            .unwrap();
+        let error = store.query(&query(&["claude-work"])).unwrap_err();
+        assert_eq!(error.code, "history_unavailable");
+        connection
+            .execute("DELETE FROM fetch_failures", [])
+            .unwrap();
+        connection
+            .execute("UPDATE metric_samples SET resets_at = 'soon'", [])
+            .unwrap();
+        let error = store.query(&query(&["claude-work"])).unwrap_err();
         assert_eq!(error.code, "history_unavailable");
     }
 

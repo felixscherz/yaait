@@ -207,9 +207,9 @@ struct HistoryArgs {
     #[arg(long = "metric", value_name = "METRIC_ID")]
     metrics: Vec<String>,
     /// Oldest entries to show: a duration before now, such as 30m, 24h, or
-    /// 7d, or an RFC 3339 timestamp
-    #[arg(long, value_name = "WHEN", default_value = "7d", value_parser = yaait::parse_time_bound)]
-    since: TimeBound,
+    /// 7d, or an RFC 3339 timestamp [default: 7 days before --until]
+    #[arg(long, value_name = "WHEN", value_parser = yaait::parse_time_bound)]
+    since: Option<TimeBound>,
     /// Newest entries to show, in the same form as --since [default: now]
     #[arg(long, value_name = "WHEN", value_parser = yaait::parse_time_bound)]
     until: Option<TimeBound>,

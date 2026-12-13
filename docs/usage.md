@@ -363,8 +363,11 @@ What gets recorded:
 
 - Reports fetched by `usage` and `check`, and the report `add` and `setup`
   fetch to check new credentials, with every metric, including detail metrics.
-- Failed fetches, including timeouts and responses yaait rejects as invalid,
-  with their error code only. Error messages and credentials are never stored.
+- Failed fetches, with their error code only: errors from the provider or the
+  network, timeouts, and responses yaait rejects as invalid. Errors before
+  yaait asks the provider, such as missing credentials or a provider this
+  version doesn't support, aren't recorded. Error messages and credentials are
+  never stored.
 - Reports served from the cache aren't recorded again, and neither are stale
   fallback reports. A report is recorded once, when it is fetched.
 
@@ -381,8 +384,8 @@ Options:
   any of them are left out. Named metrics are shown even when they aren't
   primary.
 - `--since WHEN` and `--until WHEN` take a duration before now, such as `30m`,
-  `24h`, or `7d`, or an RFC 3339 timestamp. `--since` defaults to `7d` and
-  `--until` to now.
+  `24h`, or `7d`, or an RFC 3339 timestamp. `--until` defaults to now and
+  `--since` to seven days before `--until`.
 - `--limit N` returns at most `N` observations, 1000 by default, and at most
   `N` failures, newest first.
 - `--details` includes every metric. Without it, only primary metrics are
@@ -445,9 +448,13 @@ Unknown amounts are `null`, never `0`:
 }
 ```
 
-`tracker_generation` is when the tracker was last added, set up, enabled, or
-disabled before the fetch, so reports from before a tracker was reconfigured,
-for example for another account, can be told apart.
+`tracker_generation` identifies the tracker configuration the report was
+fetched with: the time the tracker was last added, set up, enabled, or
+disabled. Reports with the same generation come from the same configuration;
+a different generation means the tracker was reconfigured, possibly for
+another account. Compare generations for equality only. They aren't ordered
+against `observed_at`: the report that `add` or `setup` fetches is observed
+before the configuration is saved.
 
 ### Storage
 
@@ -462,13 +469,18 @@ The history is a SQLite database, `history.sqlite3`, in the data directory.
 The file is readable only by its owner. yaait doesn't prune it. Each fetch
 adds roughly 200 bytes plus 150 bytes per metric, so a tracker with four
 metrics fetched every five minutes around the clock grows it by about 80 MB a
-year. `yaait remove` deletes the tracker's history. To start over, delete the
-file.
+year. `yaait remove` deletes the tracker's history, and `yaait add` deletes
+any history left under the same tracker ID, so a new tracker never inherits an
+old one's history. To start over, delete the file.
 
 You can query the database with `sqlite3` or any SQLite client. The schema
-version is in `PRAGMA user_version`; newer yaait versions only add to it. All
+version is in `PRAGMA user_version`; newer yaait versions only add to it, so an
+older yaait can still read a newer database with `yaait history`, but stops
+recording to it and warns `history_unavailable` instead. All
 timestamps are RFC 3339 UTC text with microseconds, such as
-`2026-12-13T12:00:00.000000Z`, so they sort as text. Unknown values are `NULL`.
+`2026-12-13T12:00:00.000000Z`, so they sort as text. Compare them with
+values in the same format. `observed_at` in `usage` and `history` output is
+the same instant, also truncated to microseconds. Unknown values are `NULL`.
 
 - `observations`: one row per fetched report. `id`, `tracker_id`,
   `provider_id`, `tracker_generation`, `observed_at` (when the provider was
@@ -489,7 +501,7 @@ sqlite3 "$(yaait --format json debug | jq -r .data.history_file)" "
   SELECT o.observed_at, s.used, s.limit_value
   FROM observations o JOIN metric_samples s ON s.observation_id = o.id
   WHERE o.tracker_id = 'claude-work' AND s.metric_id = 'five-hour'
-    AND o.observed_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 day')
+    AND o.observed_at >= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-1 day')
   ORDER BY o.observed_at"
 ```
 

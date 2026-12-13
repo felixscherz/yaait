@@ -1905,3 +1905,68 @@ fn history_until_must_not_precede_since() {
     );
     assert!(!isolated_paths(home.path()).history_file().exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_history_commands_print_only_errors() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[("litellm-a", "sk-active"), ("litellm-b", "sk-active")],
+    );
+    let output = yaait_in(home.path())
+        .args(["history", "--tracker", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("[tracker_not_found]"), "{stderr}");
+
+    // A corrupt database fails history, and only warns for usage.
+    let history = isolated_paths(home.path()).history_file();
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", history.display()));
+    }
+    std::fs::write(&history, vec![b'x'; 4096]).unwrap();
+    let output = yaait_in(home.path()).arg("history").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{:?}", output.stdout);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("[history_unavailable]"), "{stderr}");
+    let response = run_history(home.path(), &[], 1);
+    assert_eq!(response["data"], Value::Null);
+    assert_eq!(response["errors"][0]["code"], "history_unavailable");
+    let response = run_usage(home.path(), &["--refresh"], 0);
+    assert_eq!(response["warnings"][0]["code"], "history_unavailable");
+    assert_eq!(response["data"]["trackers"].as_array().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_and_history_report_the_same_observation_time() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[("litellm-a", "sk-active"), ("litellm-b", "sk-active")],
+    );
+    let usage = run_usage(home.path(), &["--refresh"], 0);
+    let history = run_history(home.path(), &["--limit", "2"], 0);
+    for id in ["litellm-a", "litellm-b"] {
+        let recorded = history["data"]["observations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tracker_id"] == id)
+            .unwrap();
+        let from_usage: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(usage_entry(&usage, id)["observed_at"].clone()).unwrap();
+        let from_history: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(recorded["observed_at"].clone()).unwrap();
+        assert_eq!(from_usage, from_history, "{id}");
+    }
+}
