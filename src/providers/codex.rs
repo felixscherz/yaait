@@ -1,8 +1,7 @@
 use crate::{
-    CachePolicy, Identity, MetricDescriptor, MetricKind, MetricTier, PreparedSetup,
-    ProviderDescriptor, ReportCache, Secret, SecretMap, SetupContext, SetupField, SetupFieldKind,
-    SetupInput, SetupSchema, TrackerContext, TrackerError, TrackerProvider, UsageMetric,
-    UsageReport,
+    Identity, MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor, Secret,
+    SecretMap, SetupContext, SetupField, SetupFieldKind, SetupInput, SetupSchema, TrackerContext,
+    TrackerError, TrackerProvider, UsageMetric, UsageReport,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -205,17 +204,7 @@ impl TrackerProvider for CodexProvider {
             initial_report: Some(report),
         })
     }
-    async fn collect(
-        &self,
-        ctx: &TrackerContext,
-        policy: CachePolicy,
-    ) -> Result<UsageReport, TrackerError> {
-        let cache = ReportCache::new(ctx.cache_dir.clone());
-        if policy == CachePolicy::Cached
-            && let Some(report) = cache.fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
-        {
-            return Ok(report);
-        }
+    async fn collect(&self, ctx: &TrackerContext) -> Result<UsageReport, TrackerError> {
         let (token, account) = Self::credentials(&ctx.tracker.settings, &ctx.credentials)?;
         if ctx
             .tracker
@@ -230,7 +219,6 @@ impl TrackerProvider for CodexProvider {
             ));
         }
         let report = self.fetch(&ctx.http, &token, account.as_deref()).await?;
-        cache.store(&report);
         Ok(report)
     }
 }
@@ -550,16 +538,17 @@ mod tests {
         assert_eq!(prepared.secrets["token"].expose(), "personal-token");
         let a = context("personal", "personal-token", temp.path().join("personal"));
         let b = context("work", "work-token", temp.path().join("work"));
-        let first = provider.collect(&a, CachePolicy::Cached).await.unwrap();
-        let second = provider.collect(&b, CachePolicy::Cached).await.unwrap();
+        let first = provider.collect(&a).await.unwrap();
+        let second = provider.collect(&b).await.unwrap();
         assert_eq!(first.metrics[0].remaining, Some(75.0));
         assert_eq!(second.metrics[0].remaining, Some(10.0));
-        let cached = provider.collect(&a, CachePolicy::Cached).await.unwrap();
-        assert_eq!(cached.observed_at, first.observed_at);
-        assert_eq!(personal.calls_async().await, 2);
-        assert_eq!(work.calls_async().await, 1);
-        provider.collect(&a, CachePolicy::Refresh).await.unwrap();
+        // Every collect fetches; the application owns the cache.
+        let again = provider.collect(&a).await.unwrap();
+        assert_eq!(again.metrics, first.metrics);
+        assert!(again.observed_at >= first.observed_at);
         assert_eq!(personal.calls_async().await, 3);
+        assert_eq!(work.calls_async().await, 1);
+        assert!(!a.cache_dir.exists());
     }
     #[tokio::test]
     async fn classifies_http_errors_without_exposing_response_bodies() {
@@ -631,16 +620,13 @@ mod tests {
         let mut ctx = context("personal", "unused", temp.path().join("cache"));
         ctx.tracker.settings = prepared.public_settings;
         ctx.credentials.clear();
-        let report = provider.collect(&ctx, CachePolicy::Refresh).await.unwrap();
+        let report = provider.collect(&ctx).await.unwrap();
         assert_eq!(
             report.identity.unwrap().account.as_deref(),
             Some("original-account")
         );
         std::fs::write(file, serde_json::to_vec(&serde_json::json!({"tokens":{"access_token":"new-token", "account_id":"new-account"}})).unwrap()).unwrap();
-        let error = provider
-            .collect(&ctx, CachePolicy::Refresh)
-            .await
-            .unwrap_err();
+        let error = provider.collect(&ctx).await.unwrap_err();
         assert_eq!(error.code, "authentication_failed");
         assert_eq!(request.calls_async().await, 2);
     }

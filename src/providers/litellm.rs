@@ -7,10 +7,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CachePolicy, Identity, MetricDescriptor, MetricKind, MetricTier, PreparedSetup,
-    ProviderDescriptor, ProviderId, ReportCache, Secret, SecretMap, SetupContext, SetupField,
-    SetupFieldKind, SetupInput, SetupSchema, TrackerContext, TrackerError, TrackerProvider,
-    UsageMetric, UsageReport,
+    Identity, MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor,
+    ProviderId, Secret, SecretMap, SetupContext, SetupField, SetupFieldKind, SetupInput,
+    SetupSchema, TrackerContext, TrackerError, TrackerProvider, UsageMetric, UsageReport,
 };
 
 const BASE_URL: &str = "base_url";
@@ -304,17 +303,7 @@ impl TrackerProvider for LiteLlmProvider {
         })
     }
 
-    async fn collect(
-        &self,
-        ctx: &TrackerContext,
-        policy: CachePolicy,
-    ) -> Result<UsageReport, TrackerError> {
-        let cache = ReportCache::new(ctx.cache_dir.clone());
-        if policy == CachePolicy::Cached
-            && let Some(report) = cache.fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
-        {
-            return Ok(report);
-        }
+    async fn collect(&self, ctx: &TrackerContext) -> Result<UsageReport, TrackerError> {
         let base_url = setting_string(&ctx.tracker.settings, BASE_URL)?;
         let http = litellm_http_client(&ctx.http, base_url)?;
         let window = ReportingWindow::parse(setting_string(&ctx.tracker.settings, WINDOW)?)?;
@@ -325,7 +314,6 @@ impl TrackerProvider for LiteLlmProvider {
         let (_, report) = self
             .fetch_report(&http, base_url, token.expose(), fallback_user_id, window)
             .await?;
-        cache.store(&report);
         Ok(report)
     }
 }
@@ -1154,10 +1142,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = tracker_context(temp.path().join("cache"));
 
-        let report = provider
-            .collect(&context, CachePolicy::Cached)
-            .await
-            .unwrap();
+        let report = provider.collect(&context).await.unwrap();
 
         crate::validate_report(&report).unwrap();
         assert_eq!(
@@ -1192,10 +1177,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = tracker_context(temp.path().join("cache"));
 
-        let report = provider
-            .collect(&context, CachePolicy::Cached)
-            .await
-            .unwrap();
+        let report = provider.collect(&context).await.unwrap();
 
         crate::validate_report(&report).unwrap();
         let budget = report
@@ -1257,10 +1239,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = tracker_context(temp.path().join("cache"));
 
-        let report = provider
-            .collect(&context, CachePolicy::Refresh)
-            .await
-            .unwrap();
+        let report = provider.collect(&context).await.unwrap();
 
         crate::validate_report(&report).unwrap();
         assert!(month_to_date.calls_async().await >= 1);
@@ -1286,10 +1265,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = tracker_context(temp.path().join("cache"));
 
-        let report = provider
-            .collect(&context, CachePolicy::Refresh)
-            .await
-            .unwrap();
+        let report = provider.collect(&context).await.unwrap();
 
         assert!(
             report
@@ -1300,30 +1276,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_reuses_a_fresh_cached_report_until_refresh() {
+    async fn collect_always_fetches_and_leaves_caching_to_the_application() {
         let server = MockServer::start_async().await;
         let (key_info, activity) = mock_success(&server).await;
         let provider = LiteLlmProvider::test_base_url(server.base_url());
         let temp = tempfile::tempdir().unwrap();
         let context = tracker_context(temp.path().join("cache"));
 
-        provider
-            .collect(&context, CachePolicy::Cached)
-            .await
-            .unwrap();
-        provider
-            .collect(&context, CachePolicy::Cached)
-            .await
-            .unwrap();
-        assert_eq!(key_info.calls_async().await, 1);
-        assert_eq!(activity.calls_async().await, 1);
-
-        provider
-            .collect(&context, CachePolicy::Refresh)
-            .await
-            .unwrap();
+        provider.collect(&context).await.unwrap();
+        provider.collect(&context).await.unwrap();
         assert_eq!(key_info.calls_async().await, 2);
         assert_eq!(activity.calls_async().await, 2);
+        assert!(!context.cache_dir.exists());
     }
 
     #[test]
@@ -1393,10 +1357,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let context = tracker_context(temp.path().join("cache"));
             let provider = LiteLlmProvider::test_base_url(server.base_url());
-            let report = provider
-                .collect(&context, CachePolicy::Refresh)
-                .await
-                .unwrap();
+            let report = provider.collect(&context).await.unwrap();
             crate::validate_report(&report).unwrap();
             assert_eq!(report.metrics.len(), 1);
             let budget = &report.metrics[0];
@@ -1411,11 +1372,8 @@ mod tests {
                     .unwrap()
                     .contains("sk-user-secret")
             );
-            let cached = provider
-                .collect(&context, CachePolicy::Cached)
-                .await
-                .unwrap();
-            assert_eq!(cached, report);
+            let again = provider.collect(&context).await.unwrap();
+            assert_eq!(again.metrics, report.metrics);
         }
     }
 
@@ -1500,10 +1458,7 @@ mod tests {
             .await;
             let temp = tempfile::tempdir().unwrap();
             let report = LiteLlmProvider::test_base_url(server.base_url())
-                .collect(
-                    &tracker_context(temp.path().join("cache")),
-                    CachePolicy::Refresh,
-                )
+                .collect(&tracker_context(temp.path().join("cache")))
                 .await
                 .unwrap();
             crate::validate_report(&report).unwrap();
@@ -1523,10 +1478,7 @@ mod tests {
             mock_key_info(&server, 422, body).await;
             let temp = tempfile::tempdir().unwrap();
             let error = LiteLlmProvider::test_base_url(server.base_url())
-                .collect(
-                    &tracker_context(temp.path().join("cache")),
-                    CachePolicy::Refresh,
-                )
+                .collect(&tracker_context(temp.path().join("cache")))
                 .await
                 .unwrap_err();
             assert_eq!(error.code, "invalid_provider_response");

@@ -7,10 +7,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CachePolicy, MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor,
-    ProviderId, ReportCache, Secret, SecretMap, SetupContext, SetupField, SetupFieldKind,
-    SetupInput, SetupSchema, TrackerContext, TrackerError, TrackerProvider, UsageMetric,
-    UsageReport,
+    MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor, ProviderId,
+    Secret, SecretMap, SetupContext, SetupField, SetupFieldKind, SetupInput, SetupSchema,
+    TrackerContext, TrackerError, TrackerProvider, UsageMetric, UsageReport,
 };
 
 const ENDPOINT: &str = "https://api.github.com/copilot_internal/user";
@@ -147,17 +146,7 @@ impl TrackerProvider for GitHubCopilotProvider {
         })
     }
 
-    async fn collect(
-        &self,
-        ctx: &TrackerContext,
-        policy: CachePolicy,
-    ) -> Result<UsageReport, TrackerError> {
-        let cache = ReportCache::new(ctx.cache_dir.clone());
-        if policy == CachePolicy::Cached
-            && let Some(report) = cache.fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
-        {
-            return Ok(report);
-        }
+    async fn collect(&self, ctx: &TrackerContext) -> Result<UsageReport, TrackerError> {
         let token = ctx.credentials.get("token").ok_or_else(|| {
             TrackerError::new("authentication_failed", "tracker credential is missing")
         })?;
@@ -168,7 +157,6 @@ impl TrackerProvider for GitHubCopilotProvider {
             .and_then(Value::as_str);
         let endpoint = self.endpoint(enterprise_url)?;
         let report = self.fetch(&ctx.http, &endpoint, token.expose()).await?;
-        cache.store(&report);
         Ok(report)
     }
 }
@@ -478,7 +466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_reuses_a_fresh_cached_report_until_refresh() {
+    async fn collect_always_fetches_and_leaves_caching_to_the_application() {
         let server = MockServer::start_async().await;
         let request = server
             .mock_async(|when, then| {
@@ -493,21 +481,10 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let context = tracker_context(temp.path().join("cache"));
 
-        provider
-            .collect(&context, CachePolicy::Cached)
-            .await
-            .unwrap();
-        provider
-            .collect(&context, CachePolicy::Cached)
-            .await
-            .unwrap();
-        assert_eq!(request.calls_async().await, 1);
-
-        provider
-            .collect(&context, CachePolicy::Refresh)
-            .await
-            .unwrap();
+        provider.collect(&context).await.unwrap();
+        provider.collect(&context).await.unwrap();
         assert_eq!(request.calls_async().await, 2);
+        assert!(!context.cache_dir.exists());
     }
 
     #[tokio::test]

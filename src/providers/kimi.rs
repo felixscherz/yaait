@@ -4,9 +4,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CachePolicy, MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor,
-    ReportCache, Secret, SecretMap, SetupContext, SetupField, SetupFieldKind, SetupInput,
-    SetupSchema, TrackerContext, TrackerError, TrackerProvider, UsageMetric, UsageReport,
+    MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor, Secret, SecretMap,
+    SetupContext, SetupField, SetupFieldKind, SetupInput, SetupSchema, TrackerContext,
+    TrackerError, TrackerProvider, UsageMetric, UsageReport,
 };
 
 #[derive(Default)]
@@ -152,23 +152,12 @@ impl TrackerProvider for KimiProvider {
         })
     }
 
-    async fn collect(
-        &self,
-        ctx: &TrackerContext,
-        policy: CachePolicy,
-    ) -> Result<UsageReport, TrackerError> {
-        let cache = ReportCache::new(ctx.cache_dir.clone());
-        if policy == CachePolicy::Cached
-            && let Some(report) = cache.fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
-        {
-            return Ok(report);
-        }
+    async fn collect(&self, ctx: &TrackerContext) -> Result<UsageReport, TrackerError> {
         let region = Region::from_settings(&ctx.tracker.settings)?;
         let token = ctx.credentials.get("token").ok_or_else(|| {
             TrackerError::new("authentication_failed", "tracker credential is missing")
         })?;
         let report = self.fetch(&ctx.http, token.expose(), region).await?;
-        cache.store(&report);
         Ok(report)
     }
 }
@@ -463,29 +452,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let personal_ctx = context(temp.path(), "personal", "personal-secret");
         let work_ctx = context(temp.path(), "work", "work-secret");
-        let first = provider
-            .collect(&personal_ctx, CachePolicy::Cached)
-            .await
-            .unwrap();
-        let second = provider
-            .collect(&work_ctx, CachePolicy::Cached)
-            .await
-            .unwrap();
+        let first = provider.collect(&personal_ctx).await.unwrap();
+        let second = provider.collect(&work_ctx).await.unwrap();
         assert_ne!(first.metrics, second.metrics);
-        for (ctx, report) in [(&personal_ctx, &first), (&work_ctx, &second)] {
-            assert_eq!(
-                &provider.collect(ctx, CachePolicy::Cached).await.unwrap(),
-                report
-            );
-        }
-        assert_eq!(personal.calls_async().await, 1);
-        assert_eq!(work.calls_async().await, 1);
-        let refreshed = provider
-            .collect(&personal_ctx, CachePolicy::Refresh)
-            .await
-            .unwrap();
+        // Every collect fetches with the tracker's own credentials; the
+        // application owns the cache.
+        let refreshed = provider.collect(&personal_ctx).await.unwrap();
+        assert_eq!(refreshed.metrics, first.metrics);
         assert!(refreshed.observed_at >= first.observed_at);
         assert_eq!(personal.calls_async().await, 2);
+        assert_eq!(work.calls_async().await, 1);
+        assert!(!personal_ctx.cache_dir.exists());
         work.delete_async().await;
         server
             .mock_async(|when, then| {
@@ -495,28 +472,13 @@ mod tests {
             })
             .await;
         assert_eq!(
-            provider
-                .collect(&work_ctx, CachePolicy::Refresh)
-                .await
-                .unwrap_err()
-                .code,
+            provider.collect(&work_ctx).await.unwrap_err().code,
             "authentication_failed"
-        );
-        assert_eq!(
-            provider
-                .collect(&work_ctx, CachePolicy::Cached)
-                .await
-                .unwrap(),
-            second
         );
         let mut missing = context(temp.path(), "missing", "unused");
         missing.credentials.clear();
         assert_eq!(
-            provider
-                .collect(&missing, CachePolicy::Refresh)
-                .await
-                .unwrap_err()
-                .code,
+            provider.collect(&missing).await.unwrap_err().code,
             "authentication_failed"
         );
         missing
@@ -524,11 +486,7 @@ mod tests {
             .settings
             .insert("region".into(), json!("invalid"));
         assert_eq!(
-            provider
-                .collect(&missing, CachePolicy::Refresh)
-                .await
-                .unwrap_err()
-                .code,
+            provider.collect(&missing).await.unwrap_err().code,
             "invalid_input"
         );
     }

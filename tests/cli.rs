@@ -1039,13 +1039,16 @@ fn check_handles_balances_and_unknown_budgets() {
             Vec::new()
         };
         // A fresh cached report stands in for the provider's response.
-        ReportCache::new(paths.tracker_cache(&id.parse().unwrap())).store(&UsageReport {
-            observed_at: Utc::now(),
-            accepts_requests: None,
-            identity: None,
-            metrics,
-            attributes: Map::new(),
-        });
+        ReportCache::new(paths.tracker_cache(&id.parse().unwrap())).store(
+            &UsageReport {
+                observed_at: Utc::now(),
+                accepts_requests: None,
+                identity: None,
+                metrics,
+                attributes: Map::new(),
+            },
+            generation(home.path(), id),
+        );
     }
 
     let (response, stdout, _) = run_check(home.path(), &["--tracker", "deepseek-balance"], 0);
@@ -1285,17 +1288,26 @@ fn age_cached_report(
     use yaait::ReportCache;
 
     let paths = isolated_paths(home);
-    let mut report = ReportCache::new(paths.tracker_cache(&from.parse().unwrap()))
-        .load()
-        .unwrap();
+    let mut report = cached_report(home, from).unwrap();
     report.observed_at = chrono::Utc::now() - age;
-    ReportCache::new(paths.tracker_cache(&to.parse().unwrap())).store(&report);
+    ReportCache::new(paths.tracker_cache(&to.parse().unwrap()))
+        .store(&report, generation(home, to));
     report
+}
+
+/// The configuration generation a tracker's cache entries must carry.
+#[cfg(unix)]
+fn generation(home: &std::path::Path, id: &str) -> chrono::DateTime<chrono::Utc> {
+    yaait::FileRegistry::new(isolated_paths(home))
+        .load_manifest(&id.parse().unwrap())
+        .unwrap()
+        .updated_at
 }
 
 #[cfg(unix)]
 fn cached_report(home: &std::path::Path, id: &str) -> Option<yaait::UsageReport> {
-    yaait::ReportCache::new(isolated_paths(home).tracker_cache(&id.parse().unwrap())).load()
+    yaait::ReportCache::new(isolated_paths(home).tracker_cache(&id.parse().unwrap()))
+        .load(generation(home, id), chrono::Utc::now())
 }
 
 /// Runs `yaait --format json usage` and checks the exit status.

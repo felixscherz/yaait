@@ -4,9 +4,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    CachePolicy, MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor,
-    ReportCache, Secret, SecretMap, SetupContext, SetupField, SetupFieldKind, SetupInput,
-    SetupSchema, TrackerContext, TrackerError, TrackerProvider, UsageMetric, UsageReport,
+    MetricDescriptor, MetricKind, MetricTier, PreparedSetup, ProviderDescriptor, Secret, SecretMap,
+    SetupContext, SetupField, SetupFieldKind, SetupInput, SetupSchema, TrackerContext,
+    TrackerError, TrackerProvider, UsageMetric, UsageReport,
 };
 
 #[derive(Default)]
@@ -95,22 +95,11 @@ impl TrackerProvider for DeepSeekProvider {
         })
     }
 
-    async fn collect(
-        &self,
-        ctx: &TrackerContext,
-        policy: CachePolicy,
-    ) -> Result<UsageReport, TrackerError> {
-        let cache = ReportCache::new(ctx.cache_dir.clone());
-        if policy == CachePolicy::Cached
-            && let Some(report) = cache.fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
-        {
-            return Ok(report);
-        }
+    async fn collect(&self, ctx: &TrackerContext) -> Result<UsageReport, TrackerError> {
         let token = ctx.credentials.get("token").ok_or_else(|| {
             TrackerError::new("authentication_failed", "tracker credential is missing")
         })?;
         let report = self.fetch(&ctx.http, token.expose()).await?;
-        cache.store(&report);
         Ok(report)
     }
 }
@@ -341,30 +330,18 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let personal = context(temp.path(), "personal", "personal-secret");
         let work = context(temp.path(), "work", "work-secret");
-        let first = provider
-            .collect(&personal, CachePolicy::Cached)
-            .await
-            .unwrap();
-        let second = provider.collect(&work, CachePolicy::Cached).await.unwrap();
+        let first = provider.collect(&personal).await.unwrap();
+        let second = provider.collect(&work).await.unwrap();
         assert_ne!(first.metrics, second.metrics);
+        // Each tracker uses its own credentials, and every collect fetches:
+        // the application owns the cache.
         assert_eq!(
-            provider
-                .collect(&personal, CachePolicy::Cached)
-                .await
-                .unwrap(),
-            first
+            provider.collect(&personal).await.unwrap().metrics,
+            first.metrics
         );
-        assert_eq!(
-            provider.collect(&work, CachePolicy::Cached).await.unwrap(),
-            second
-        );
-        assert_eq!(personal_mock.calls_async().await, 1);
-        assert_eq!(work_mock.calls_async().await, 1);
-        provider
-            .collect(&personal, CachePolicy::Refresh)
-            .await
-            .unwrap();
         assert_eq!(personal_mock.calls_async().await, 2);
+        assert_eq!(work_mock.calls_async().await, 1);
+        assert!(!personal.cache_dir.exists());
         work_mock.delete_async().await;
         server
             .mock_async(|when, then| {
@@ -374,15 +351,8 @@ mod tests {
                 then.status(401).body("work-secret");
             })
             .await;
-        let error = provider
-            .collect(&work, CachePolicy::Refresh)
-            .await
-            .unwrap_err();
+        let error = provider.collect(&work).await.unwrap_err();
         assert_eq!(error.code, "authentication_failed");
-        assert_eq!(
-            provider.collect(&work, CachePolicy::Cached).await.unwrap(),
-            second
-        );
         for details in [false, true] {
             let reports: Vec<_> = [(&personal, first.clone()), (&work, second.clone())]
                 .into_iter()

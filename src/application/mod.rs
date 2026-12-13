@@ -10,9 +10,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    CachePolicy, CheckCriteria, CheckData, MetricTier, ProviderDescriptor, ProviderId,
-    ProviderSummary, SetupContext, SetupInput, TrackerContext, TrackerDetail, TrackerError,
-    TrackerId, TrackerManifest, TrackerProvider, TrackerReport, TrackerSummary, evaluate_check,
+    CheckCriteria, CheckData, MetricTier, ProviderDescriptor, ProviderId, ProviderSummary,
+    SetupContext, SetupInput, TrackerContext, TrackerDetail, TrackerError, TrackerId,
+    TrackerManifest, TrackerProvider, TrackerReport, TrackerSummary, evaluate_check,
     infrastructure::{FileRegistry, WriterLock, build_http_client},
     validate_report, validate_setup_input,
 };
@@ -221,7 +221,7 @@ impl App {
         };
         self.registry.add(&manifest, &prepared.secrets)?;
         if let Some(report) = &prepared.initial_report {
-            crate::ReportCache::new(context.cache_dir).store(report);
+            crate::ReportCache::new(context.cache_dir).store(report, manifest.updated_at);
         }
         Ok(ServiceResult::clean(TrackerData {
             tracker: (&manifest).into(),
@@ -293,7 +293,7 @@ impl App {
         manifest.updated_at = (self.clock)();
         self.registry.replace_setup(&manifest, &prepared.secrets)?;
         if let Some(report) = &prepared.initial_report {
-            crate::ReportCache::new(context.cache_dir).store(report);
+            crate::ReportCache::new(context.cache_dir).store(report, manifest.updated_at);
         }
         Ok(ServiceResult::clean(TrackerData {
             tracker: (&manifest).into(),
@@ -375,6 +375,9 @@ impl App {
                 let id = tracker.id.clone();
                 let provider_id = tracker.provider.clone();
                 let cache = crate::ReportCache::new(self.registry.paths().tracker_cache(&id));
+                // Reports are cached for the configuration they were fetched
+                // with, so a fetch that `setup` overtakes can't be served later.
+                let generation = tracker.updated_at;
                 let finish =
                     |report, cached, stale| {
                         let mut report = TrackerReport::from_report(&tracker, report)
@@ -386,10 +389,11 @@ impl App {
                         }
                         report
                     };
-                // The application decides freshness; providers fetch on a miss.
+                // The application decides freshness and owns the cache;
+                // providers only fetch.
                 if options.max_age > chrono::Duration::zero()
                     && let Some(report) = cache
-                        .fresh(options.max_age, (self.clock)())
+                        .fresh(options.max_age, generation, (self.clock)())
                         .filter(|report| validate_report(report).is_ok())
                 {
                     return (Some(finish(report, true, false)), None);
@@ -404,8 +408,9 @@ impl App {
                         credentials,
                         http: self.http.clone(),
                     };
-                    let report = provider.collect(&context, CachePolicy::Refresh).await?;
+                    let report = provider.collect(&context).await?;
                     validate_report(&report)?;
+                    cache.store(&report, generation);
                     Ok(report)
                 };
                 let result = match tokio::time::timeout(self.config.tracker_timeout, result).await {
@@ -415,11 +420,12 @@ impl App {
                 match result {
                     Ok(report) => (Some(finish(report, false, false)), None),
                     Err(error) => {
-                        // A failed fetch leaves the cache alone, so the last good
-                        // report can stand in, marked stale, next to the error.
+                        // A failed or invalid fetch leaves the cache alone, so
+                        // the last good report can stand in, marked stale, next
+                        // to the error.
                         let now = (self.clock)();
                         let fallback = cache
-                            .load()
+                            .load(generation, now)
                             .filter(|report| {
                                 now.signed_duration_since(report.observed_at)
                                     <= crate::STALE_FALLBACK_MAX_AGE
@@ -534,9 +540,12 @@ mod tests {
 
     #[derive(Default)]
     struct FakeProvider {
-        policies: std::sync::Mutex<Vec<CachePolicy>>,
+        /// How many times `collect` was called.
+        fetches: std::sync::Mutex<usize>,
         /// Trackers whose fetches fail from now on.
         fail: std::sync::Mutex<BTreeSet<String>>,
+        /// Trackers whose fetches return a report that fails validation.
+        invalid: std::sync::Mutex<BTreeSet<String>>,
     }
 
     #[async_trait]
@@ -575,18 +584,24 @@ mod tests {
             })
         }
 
-        async fn collect(
-            &self,
-            ctx: &TrackerContext,
-            policy: CachePolicy,
-        ) -> Result<UsageReport, TrackerError> {
-            self.policies.lock().unwrap().push(policy);
+        async fn collect(&self, ctx: &TrackerContext) -> Result<UsageReport, TrackerError> {
+            *self.fetches.lock().unwrap() += 1;
             if ctx.credentials["token"].expose() == "bad"
                 || self.fail.lock().unwrap().contains(ctx.tracker.id.as_str())
             {
                 return Err(TrackerError::new("authentication_failed", "token rejected"));
             }
-            Ok(fake_report())
+            let mut report = fake_report();
+            if self
+                .invalid
+                .lock()
+                .unwrap()
+                .contains(ctx.tracker.id.as_str())
+            {
+                let duplicate = report.metrics[0].clone();
+                report.metrics.push(duplicate);
+            }
+            Ok(report)
         }
     }
 
@@ -688,18 +703,17 @@ mod tests {
             crate::ReportCache::new(registry.paths().tracker_cache(&"personal".parse().unwrap()));
         let work =
             crate::ReportCache::new(registry.paths().tracker_cache(&"work".parse().unwrap()));
-        let original = personal
-            .fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
-            .unwrap();
-        let work_report = work.fresh(crate::DEFAULT_CACHE_TTL, Utc::now()).unwrap();
+        let personal_id: TrackerId = "personal".parse().unwrap();
+        let work_id: TrackerId = "work".parse().unwrap();
+        let generation = |id| registry.load_manifest(id).unwrap().updated_at;
+        let original = personal.load(generation(&personal_id), Utc::now()).unwrap();
+        let work_report = work.load(generation(&work_id), Utc::now()).unwrap();
         assert_eq!(
             app.add(add("personal")).await.unwrap_err().code,
             "tracker_exists"
         );
         assert_eq!(
-            personal
-                .fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
-                .unwrap(),
+            personal.load(generation(&personal_id), Utc::now()).unwrap(),
             original
         );
         app.setup(&"personal".parse().unwrap(), input("new"))
@@ -707,13 +721,13 @@ mod tests {
             .unwrap();
         assert_ne!(
             personal
-                .fresh(crate::DEFAULT_CACHE_TTL, Utc::now())
+                .load(generation(&personal_id), Utc::now())
                 .unwrap()
                 .observed_at,
             original.observed_at
         );
         assert_eq!(
-            work.fresh(crate::DEFAULT_CACHE_TTL, Utc::now()).unwrap(),
+            work.load(generation(&work_id), Utc::now()).unwrap(),
             work_report
         );
     }
@@ -860,7 +874,7 @@ mod tests {
         // Setup cached a report for each tracker, so nothing is fetched.
         *offset.lock().unwrap() = chrono::Duration::minutes(2);
         let result = app.usage(&[], UsageOptions::default()).await.unwrap();
-        assert!(provider.policies.lock().unwrap().is_empty());
+        assert_eq!(*provider.fetches.lock().unwrap(), 0);
         for report in &result.data.trackers {
             assert!(report.cached && !report.stale);
             assert!((120..=125).contains(&report.age_seconds), "{report:?}");
@@ -871,7 +885,7 @@ mod tests {
             .usage(&[], max_age(chrono::Duration::seconds(30)))
             .await
             .unwrap();
-        assert_eq!(provider.policies.lock().unwrap().len(), 2);
+        assert_eq!(*provider.fetches.lock().unwrap(), 2);
         for report in &result.data.trackers {
             assert!(!report.cached && !report.stale);
             assert_eq!(report.age_seconds, 120);
@@ -882,17 +896,14 @@ mod tests {
             .usage(&[], max_age(chrono::Duration::minutes(3)))
             .await
             .unwrap();
-        assert_eq!(provider.policies.lock().unwrap().len(), 2);
+        assert_eq!(*provider.fetches.lock().unwrap(), 2);
         assert!(fresh.data.trackers.iter().all(|report| report.cached));
 
         // Zero always fetches.
         app.usage(&[], max_age(chrono::Duration::zero()))
             .await
             .unwrap();
-        assert_eq!(
-            *provider.policies.lock().unwrap(),
-            vec![CachePolicy::Refresh; 4]
-        );
+        assert_eq!(*provider.fetches.lock().unwrap(), 4);
     }
 
     #[tokio::test]
@@ -906,7 +917,9 @@ mod tests {
         add_good(&app, "work").await;
         let work: TrackerId = "work".parse().unwrap();
         let work_cache = crate::ReportCache::new(registry.paths().tracker_cache(&work));
-        let cached = work_cache.load().unwrap();
+        let generation = registry.load_manifest(&work).unwrap().updated_at;
+        let load = || work_cache.load(generation, Utc::now());
+        let cached = load().unwrap();
         provider.fail.lock().unwrap().insert("work".into());
 
         // Three hours later: personal fetches, work falls back to its cache.
@@ -924,7 +937,7 @@ mod tests {
         assert_eq!(result.errors[0].tracker_id.as_deref(), Some("work"));
         assert_eq!(result.errors[0].code, "authentication_failed");
         // The failure left the cache alone.
-        assert_eq!(work_cache.load().unwrap(), cached);
+        assert_eq!(load().unwrap(), cached);
 
         // Check never trusts the stale report: work fails with its error.
         let check = app
@@ -945,6 +958,113 @@ mod tests {
             .unwrap();
         assert!(result.data.trackers.is_empty());
         assert_eq!(result.errors.len(), 1);
-        assert_eq!(work_cache.load().unwrap(), cached);
+        assert_eq!(load().unwrap(), cached);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_fetched_report_is_an_error_and_leaves_the_cache_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let provider = Arc::new(FakeProvider::default());
+        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::zero()));
+        let app = app_with_offset(registry.clone(), provider.clone(), offset);
+        add_good(&app, "personal").await;
+        add_good(&app, "work").await;
+        let work: TrackerId = "work".parse().unwrap();
+        let generation = registry.load_manifest(&work).unwrap().updated_at;
+        let cache = crate::ReportCache::new(registry.paths().tracker_cache(&work));
+        let cached = cache.load(generation, Utc::now()).unwrap();
+        provider.invalid.lock().unwrap().insert("work".into());
+
+        let result = app
+            .usage(&[], max_age(chrono::Duration::zero()))
+            .await
+            .unwrap();
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].code, "invalid_provider_response");
+        assert_eq!(result.errors[0].tracker_id.as_deref(), Some("work"));
+        let stale = result.data.trackers.iter().find(|r| r.id == work).unwrap();
+        assert!(stale.stale);
+        assert_eq!(stale.observed_at, cached.observed_at);
+        assert_eq!(cache.load(generation, Utc::now()).unwrap(), cached);
+    }
+
+    #[tokio::test]
+    async fn reports_from_beyond_the_allowed_clock_skew_are_not_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let provider = Arc::new(FakeProvider::default());
+        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::zero()));
+        let app = app_with_offset(registry.clone(), provider.clone(), offset);
+        add_good(&app, "personal").await;
+        add_good(&app, "work").await;
+        let work: TrackerId = "work".parse().unwrap();
+        let generation = registry.load_manifest(&work).unwrap().updated_at;
+        let cache = crate::ReportCache::new(registry.paths().tracker_cache(&work));
+        let mut future = fake_report();
+        future.observed_at = Utc::now() + crate::MAX_CLOCK_SKEW + chrono::Duration::minutes(1);
+        cache.store(&future, generation);
+
+        // Not served as fresh: work is fetched, personal comes from cache.
+        let result = app
+            .usage(&[], max_age(chrono::Duration::hours(1)))
+            .await
+            .unwrap();
+        assert_eq!(*provider.fetches.lock().unwrap(), 1);
+        let fetched = result.data.trackers.iter().find(|r| r.id == work).unwrap();
+        assert!(!fetched.cached);
+        assert!(fetched.observed_at < future.observed_at);
+
+        // Not a fallback either.
+        cache.store(&future, generation);
+        provider.fail.lock().unwrap().insert("work".into());
+        let result = app
+            .usage(std::slice::from_ref(&work), UsageOptions::default())
+            .await
+            .unwrap();
+        assert!(result.data.trackers.is_empty());
+        assert_eq!(result.errors.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_report_fetched_before_setup_changed_the_tracker_is_not_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let provider = Arc::new(FakeProvider::default());
+        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::zero()));
+        let app = app_with_offset(registry.clone(), provider.clone(), offset.clone());
+        add_good(&app, "personal").await;
+        add_good(&app, "work").await;
+        let work: TrackerId = "work".parse().unwrap();
+        let before = registry.load_manifest(&work).unwrap().updated_at;
+
+        *offset.lock().unwrap() = chrono::Duration::seconds(1);
+        app.setup(&work, input("new")).await.unwrap();
+        let after = registry.load_manifest(&work).unwrap().updated_at;
+        assert_ne!(before, after);
+        // A usage fetch that started with the old credentials finishes after
+        // setup and caches the old account's report.
+        let cache = crate::ReportCache::new(registry.paths().tracker_cache(&work));
+        let mut old_account = fake_report();
+        old_account.metrics.truncate(1);
+        cache.store(&old_account, before);
+
+        let result = app
+            .usage(std::slice::from_ref(&work), UsageOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(*provider.fetches.lock().unwrap(), 1);
+        assert!(!result.data.trackers[0].cached);
+        assert_eq!(cache.load(after, Utc::now()).unwrap().metrics.len(), 2);
+
+        // Nor is it a fallback when the next fetch fails.
+        cache.store(&old_account, before);
+        provider.fail.lock().unwrap().insert("work".into());
+        let result = app
+            .usage(std::slice::from_ref(&work), UsageOptions::default())
+            .await
+            .unwrap();
+        assert!(result.data.trackers.is_empty());
+        assert_eq!(result.errors.len(), 1);
     }
 }

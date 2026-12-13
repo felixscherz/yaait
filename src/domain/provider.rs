@@ -79,16 +79,6 @@ pub struct PreparedSetup {
     pub initial_report: Option<UsageReport>,
 }
 
-/// How a tracker should treat its cached usage report during `collect`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CachePolicy {
-    /// Reuse the cached report while it is still fresh.
-    #[default]
-    Cached,
-    /// Ignore any cached report and query the provider API.
-    Refresh,
-}
-
 pub fn validate_setup_input(schema: &SetupSchema, input: &SetupInput) -> Result<(), TrackerError> {
     let known: BTreeSet<_> = schema
         .fields
@@ -164,9 +154,7 @@ pub trait TrackerProvider: Send + Sync {
         input: SetupInput,
     ) -> Result<PreparedSetup, TrackerError>;
 
-    async fn collect(
-        &self,
-        ctx: &TrackerContext,
-        policy: CachePolicy,
-    ) -> Result<UsageReport, TrackerError>;
+    /// Queries the provider for the tracker's current usage. The application
+    /// decides when to use a cached report instead, and stores the reports.
+    async fn collect(&self, ctx: &TrackerContext) -> Result<UsageReport, TrackerError>;
 }

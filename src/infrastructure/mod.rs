@@ -3,7 +3,7 @@ mod http;
 mod lock;
 mod registry;
 
-pub use cache::{DEFAULT_CACHE_TTL, ReportCache};
+pub use cache::{DEFAULT_CACHE_TTL, MAX_CLOCK_SKEW, ReportCache};
 pub use http::build_http_client;
 pub(crate) use http::build_http_client_allow_http;
 pub use lock::WriterLock;

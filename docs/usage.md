@@ -67,6 +67,13 @@ yaait usage --max-age 0       # Always fetch, the same as --refresh
 `--max-age` takes a whole number followed by `s`, `m`, or `h`, or `0`.
 `--refresh` and `--max-age` can't be combined.
 
+A report served from the cache doesn't load the tracker's credentials, so a
+missing or broken credential only shows up once the report is fetched again.
+Reports cached before `setup`, `enable`, or `disable` changed a tracker aren't
+used afterwards; `setup` caches the report it fetched while checking the new
+credentials. A cached report observed more than a minute in the future, for
+example after the system clock was set back, isn't used either.
+
 Every tracker report in the JSON output says how fresh it is:
 
 ```json
@@ -87,8 +94,9 @@ When a fetch fails, `usage` still includes the tracker's last cached report if
 it was observed in the past 24 hours, with `"stale": true` and `"cached":
 true`. The fetch error is still reported in `errors` for that tracker, so the
 response is partial and exits `2`. Older reports aren't used, and a failed
-fetch never replaces or deletes the cached report. `check` never relies on a
-stale report: the tracker fails with reason `error`.
+fetch, including one whose response yaait rejects as invalid, never replaces or
+deletes the cached report. `check` never relies on a stale report: the tracker
+fails with reason `error`.
 
 The default human view flags stale reports next to the tracker ID, after any
 low or exhausted status. `--details` also shows when each report was observed
