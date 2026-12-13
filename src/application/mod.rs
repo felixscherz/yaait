@@ -1617,7 +1617,9 @@ mod tests {
         for id in ["personal", "work"] {
             add_good(&app, id).await;
             let manifest = app.registry.load_manifest(&id.parse().unwrap()).unwrap();
-            assert_ne!(manifest.updated_at.timestamp_subsec_nanos() % 1_000, 0);
+            // The clock has sub-microsecond digits, but generations are
+            // stored at the microseconds history uses.
+            assert_eq!(manifest.updated_at.timestamp_subsec_nanos() % 1_000, 0);
         }
         // Personal burned 30 points in the past hour; work none.
         provider
