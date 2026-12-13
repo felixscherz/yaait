@@ -7,6 +7,31 @@ fn yaait() -> Command {
     Command::new(env!("CARGO_BIN_EXE_yaait"))
 }
 
+/// Paths the binary resolves for its data and cache when run by `yaait_in`.
+#[cfg(unix)]
+fn isolated_paths(home: &std::path::Path) -> yaait::AppPaths {
+    let (data, cache) = if cfg!(target_os = "macos") {
+        ("Library/Application Support", "Library/Caches")
+    } else {
+        (".local/share", ".cache")
+    };
+    yaait::AppPaths {
+        data_root: home.join(data).join("yaait"),
+        cache_root: home.join(cache).join("yaait"),
+    }
+}
+
+/// A yaait command whose data and cache live under the given home directory.
+#[cfg(unix)]
+fn yaait_in(home: &std::path::Path) -> Command {
+    let mut command = yaait();
+    command
+        .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME");
+    command
+}
+
 #[test]
 fn provider_discovery_uses_the_versioned_json_envelope() {
     let output = yaait()
@@ -408,12 +433,12 @@ fn openrouter_setup_is_discoverable() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn litellm_budget_exceeded_is_successful_in_human_and_json_usage() {
     use chrono::Utc;
     use httpmock::{Method::GET, MockServer};
-    use yaait::{AppPaths, FileRegistry, Secret, TrackerManifest};
+    use yaait::{FileRegistry, Secret, TrackerManifest};
 
     let server = MockServer::start();
     for (token, spend, limit) in [("sk-exhausted", 41.5, 40.0), ("sk-active", 2.0, 10.0)] {
@@ -441,12 +466,7 @@ fn litellm_budget_exceeded_is_successful_in_human_and_json_usage() {
     });
 
     let home = tempfile::tempdir().unwrap();
-    let data = home.path().join("data");
-    let cache = home.path().join("cache");
-    let registry = FileRegistry::new(AppPaths {
-        data_root: data.join("yaait"),
-        cache_root: cache.join("yaait"),
-    });
+    let registry = FileRegistry::new(isolated_paths(home.path()));
     for (id, token) in [
         ("litellm-exhausted", "sk-exhausted"),
         ("litellm-active", "sk-active"),
@@ -472,11 +492,7 @@ fn litellm_budget_exceeded_is_successful_in_human_and_json_usage() {
     }
     for json in [false, true] {
         for details in [false, true] {
-            let mut command = yaait();
-            command
-                .env("HOME", home.path())
-                .env("XDG_DATA_HOME", &data)
-                .env("XDG_CACHE_HOME", &cache);
+            let mut command = yaait_in(home.path());
             if json {
                 command.args(["--format", "json"]);
             }
@@ -522,21 +538,16 @@ fn litellm_budget_exceeded_is_successful_in_human_and_json_usage() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn litellm_without_a_budget_shows_spend_in_human_and_json_usage() {
     use chrono::Utc;
     use httpmock::{Method::GET, MockServer};
-    use yaait::{AppPaths, FileRegistry, Secret, TrackerManifest};
+    use yaait::{FileRegistry, Secret, TrackerManifest};
 
     let server = MockServer::start();
     let home = tempfile::tempdir().unwrap();
-    let data = home.path().join("data");
-    let cache = home.path().join("cache");
-    let registry = FileRegistry::new(AppPaths {
-        data_root: data.join("yaait"),
-        cache_root: cache.join("yaait"),
-    });
+    let registry = FileRegistry::new(isolated_paths(home.path()));
     for (id, token, spend) in [
         ("litellm-personal", "sk-personal", 2.0),
         ("litellm-work", "sk-work", 3.5),
@@ -584,11 +595,7 @@ fn litellm_without_a_budget_shows_spend_in_human_and_json_usage() {
     }
     for json in [false, true] {
         for details in [false, true] {
-            let mut command = yaait();
-            command
-                .env("HOME", home.path())
-                .env("XDG_DATA_HOME", &data)
-                .env("XDG_CACHE_HOME", &cache);
+            let mut command = yaait_in(home.path());
             if json {
                 command.args(["--format", "json"]);
             }
