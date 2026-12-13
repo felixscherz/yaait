@@ -252,8 +252,11 @@ impl FileRegistry {
     ) -> Result<(), TrackerError> {
         let dir = self.paths.tracker_data(&manifest.id);
         ensure_real_dir(&dir)?;
-        atomic_replace_json(&dir.join(MANIFEST_FILE), manifest)?;
-        atomic_replace_json(&dir.join(CREDENTIALS_FILE), &credential_document(secrets))
+        // Credentials first: a concurrent `usage` that reads the new manifest
+        // generation must not fetch with the old credentials and cache the
+        // old account's report under the new generation.
+        atomic_replace_json(&dir.join(CREDENTIALS_FILE), &credential_document(secrets))?;
+        atomic_replace_json(&dir.join(MANIFEST_FILE), manifest)
     }
 
     pub fn replace_manifest(&self, manifest: &TrackerManifest) -> Result<(), TrackerError> {
