@@ -31,6 +31,13 @@ spend since the start of the calendar month, falling back to reported spend for
 the configured reporting window if the monthly total is unavailable. Token and
 request counts remain available with `--details`; remaining budget stays unknown.
 
+Each tracker carries an assessment: `available`, `low` (under 20% left),
+`exhausted`, or `unknown`, with the metric that limits it and, for exhausted
+trackers, when budget returns. The human report flags low and exhausted
+trackers next to their ID, and JSON reports include it under `assessment`.
+See the [usage guide](https://felixscherz.github.io/yaait/usage/#assessment)
+for the rules.
+
 ## Supported providers
 
 | Provider | Reports | Setup guide |

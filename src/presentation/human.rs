@@ -52,11 +52,7 @@ fn render_usage(data: &Value) -> String {
         return out;
     };
     for tracker in trackers {
-        push_line(
-            &mut out,
-            0,
-            &format!("{}:", text(tracker, "id").unwrap_or("unknown")),
-        );
+        push_line(&mut out, 0, &tracker_header(tracker));
         let Some(metrics) = tracker.get("metrics").and_then(Value::as_array) else {
             continue;
         };
@@ -80,6 +76,44 @@ fn render_usage(data: &Value) -> String {
         }
     }
     out
+}
+
+/// The tracker ID, annotated with its assessment when it needs attention.
+fn tracker_header(tracker: &Value) -> String {
+    let id = text(tracker, "id").unwrap_or("unknown");
+    let Some(assessment) = tracker.get("assessment") else {
+        return format!("{id}:");
+    };
+    match text(assessment, "status") {
+        Some("low") => match number(assessment, "remaining_ratio") {
+            Some(ratio) => format!("{id} (low, {} left):", fmt_share(ratio)),
+            None => format!("{id} (low):"),
+        },
+        Some("exhausted") => match text(assessment, "available_again_at") {
+            Some(again) => {
+                let mut note = format!("exhausted until {}", fmt_timestamp(again));
+                if let Some(relative) = text(tracker, "observed_at")
+                    .and_then(|observed_at| relative_timestamp(again, observed_at))
+                {
+                    note.push_str(&format!(", {relative}"));
+                }
+                format!("{id} ({note}):")
+            }
+            None => format!("{id} (exhausted):"),
+        },
+        _ => format!("{id}:"),
+    }
+}
+
+/// A remaining ratio as a whole percentage, rounded down so a tracker below
+/// the low threshold never reads as being at it.
+fn fmt_share(ratio: f64) -> String {
+    let percent = (ratio * 100.0).clamp(0.0, 100.0);
+    if percent > 0.0 && percent < 1.0 {
+        "<1%".into()
+    } else {
+        format!("{}%", percent.floor() as u32)
+    }
 }
 
 fn metric_lines(metric: &Value, observed_at: Option<&str>) -> Vec<String> {
@@ -566,6 +600,60 @@ mod tests {
             rendered.stdout,
             "copilot-rct:\n    used: 5,647 of 10,000 requests (56.5%)\n    resets_at: 2026-10-01 00:00:00Z (in 15 days, 14 hours)"
         );
+    }
+
+    #[test]
+    fn usage_headers_flag_low_and_exhausted_trackers() {
+        let data = json!({"trackers": [
+            {
+                "id": "claude-personal",
+                "observed_at": "2026-09-28T00:00:00Z",
+                "assessment": {"status": "available", "limiting_metric": "five-hour",
+                    "remaining_ratio": 0.75, "available_again_at": null, "low_threshold": 0.2},
+                "metrics": []
+            },
+            {
+                "id": "claude-work",
+                "observed_at": "2026-09-28T00:00:00Z",
+                "assessment": {"status": "low", "limiting_metric": "seven-day",
+                    "remaining_ratio": 0.1299, "available_again_at": null, "low_threshold": 0.2},
+                "metrics": []
+            },
+            {
+                "id": "copilot-work",
+                "observed_at": "2026-09-28T00:00:00Z",
+                "assessment": {"status": "exhausted", "limiting_metric": "premium-interactions",
+                    "remaining_ratio": 0.0, "available_again_at": "2026-10-01T00:00:00Z",
+                    "low_threshold": 0.2},
+                "metrics": []
+            },
+            {
+                "id": "litellm-work",
+                "assessment": {"status": "exhausted", "limiting_metric": "budget",
+                    "remaining_ratio": 0.0, "available_again_at": null, "low_threshold": 0.2},
+                "metrics": []
+            },
+            {
+                "id": "litellm-spend",
+                "assessment": {"status": "unknown", "limiting_metric": null,
+                    "remaining_ratio": null, "available_again_at": null, "low_threshold": 0.2},
+                "metrics": []
+            }
+        ]});
+        assert_eq!(
+            render(&envelope("usage", data)).stdout,
+            "claude-personal:\nclaude-work (low, 12% left):\n\
+             copilot-work (exhausted until 2026-10-01 00:00:00Z, in 3 days):\n\
+             litellm-work (exhausted):\nlitellm-spend:"
+        );
+    }
+
+    #[test]
+    fn shares_round_down() {
+        assert_eq!(fmt_share(0.199), "19%");
+        assert_eq!(fmt_share(0.004), "<1%");
+        assert_eq!(fmt_share(0.0), "0%");
+        assert_eq!(fmt_share(1.0), "100%");
     }
 
     #[test]

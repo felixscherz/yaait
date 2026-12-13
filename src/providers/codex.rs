@@ -251,6 +251,7 @@ fn metric(
         label: label.into(),
         kind: MetricKind::Quota,
         tier,
+        fallback: false,
         unit: "percent".into(),
         used: Some(used),
         remaining: Some(100.0 - used),
@@ -347,6 +348,7 @@ fn parse_report(payload: Value) -> Result<UsageReport, TrackerError> {
                 label: "Credit balance".into(),
                 kind: MetricKind::Balance,
                 tier: MetricTier::Primary,
+                fallback: true,
                 unit: "credit".into(),
                 used: None,
                 remaining: None,
@@ -741,6 +743,10 @@ mod tests {
             let credit = metrics.iter().find(|m| m["id"] == "credits").unwrap();
             assert_eq!(credit["value"], 12.5);
             assert_eq!(credit["unit"], "credit");
+            assert_eq!(credit["fallback"], true);
+            let assessment = &json["data"]["trackers"][0]["assessment"];
+            assert!(assessment["status"].is_string());
+            assert_ne!(assessment["limiting_metric"], "credits");
             let human = crate::presentation::human::render(&envelope);
             assert!(human.stdout.contains("personal:"));
             assert!(human.stdout.contains("work:"));

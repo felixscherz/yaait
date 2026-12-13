@@ -526,9 +526,36 @@ fn litellm_budget_exceeded_is_successful_in_human_and_json_usage() {
                 assert_eq!(budget["used"], 41.5);
                 assert_eq!(budget["limit"], 40.0);
                 assert!(budget.get("resets_at").is_none());
+                assert_eq!(
+                    exhausted["assessment"],
+                    serde_json::json!({
+                        "status": "exhausted",
+                        "limiting_metric": "budget",
+                        "remaining_ratio": 0.0,
+                        "available_again_at": null,
+                        "low_threshold": 0.2
+                    })
+                );
+                let active = trackers
+                    .iter()
+                    .find(|t| t["id"] == "litellm-active")
+                    .unwrap();
+                assert_eq!(
+                    active["assessment"],
+                    serde_json::json!({
+                        "status": "available",
+                        "limiting_metric": "budget",
+                        "remaining_ratio": 0.8,
+                        "available_again_at": null,
+                        "low_threshold": 0.2
+                    })
+                );
             } else {
-                assert!(stdout.contains("litellm-active:"));
-                assert!(stdout.contains("litellm-exhausted:"));
+                assert!(stdout.contains("litellm-active:\n"), "{stdout}");
+                assert!(
+                    stdout.contains("litellm-exhausted (exhausted):\n"),
+                    "{stdout}"
+                );
                 assert!(
                     stdout.contains("used: $41.50 of $40.00 (100.0%)"),
                     "{stdout}"
@@ -625,6 +652,8 @@ fn litellm_without_a_budget_shows_spend_in_human_and_json_usage() {
                     assert_eq!(spend["period"], "month");
                     assert!(spend.get("limit").is_none());
                     assert!(spend.get("remaining").is_none());
+                    assert_eq!(tracker["assessment"]["status"], "unknown");
+                    assert_eq!(tracker["assessment"]["limiting_metric"], Value::Null);
                 }
             } else {
                 assert!(

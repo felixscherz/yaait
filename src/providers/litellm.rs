@@ -489,6 +489,7 @@ fn report_budget_exceeded(error: TrackerError) -> Result<UsageReport, TrackerErr
             label: "Budget".into(),
             kind: MetricKind::Quota,
             tier: MetricTier::Primary,
+            fallback: false,
             unit: "usd".into(),
             used: error.details.get("used").and_then(Value::as_f64),
             remaining: Some(0.0),
@@ -783,6 +784,7 @@ fn into_report(
             label: label.into(),
             kind: MetricKind::Quota,
             tier: MetricTier::Primary,
+            fallback: false,
             unit: "usd".into(),
             used,
             remaining: used.map(|spend| (limit - spend).max(0.0)),
@@ -795,6 +797,7 @@ fn into_report(
     } else if let Some(spend) = month_to_date_spend {
         metrics.push(UsageMetric {
             tier: MetricTier::Primary,
+            fallback: false,
             ..counter_metric("month-spend", "Spend this month", "usd", spend, "month")
         });
     } else if let Some(spend) = metrics.iter_mut().find(|metric| metric.id == "spend") {
@@ -840,6 +843,7 @@ fn counter_metric(id: &str, label: &str, unit: &str, value: f64, period: &str) -
         label: label.into(),
         kind: MetricKind::Counter,
         tier: MetricTier::Detail,
+        fallback: false,
         unit: unit.into(),
         used: None,
         remaining: None,

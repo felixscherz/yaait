@@ -40,6 +40,11 @@ pub struct UsageMetric {
     pub kind: MetricKind,
     #[serde(default)]
     pub tier: MetricTier,
+    /// Marks a budget that is spent only after the tracker's main budget runs
+    /// out, such as Claude extra usage or Codex credits. Fallback metrics do
+    /// not decide the tracker's [`Assessment`](super::Assessment).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback: bool,
     pub unit: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub used: Option<f64>,
@@ -55,6 +60,10 @@ pub struct UsageMetric {
     pub resets_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub attributes: Map<String, Value>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -75,6 +84,7 @@ pub struct TrackerReport {
     pub description: Option<String>,
     pub observed_at: DateTime<Utc>,
     pub identity: Option<Identity>,
+    pub assessment: super::Assessment,
     pub metrics: Vec<UsageMetric>,
     pub attributes: Map<String, Value>,
 }
@@ -88,6 +98,7 @@ impl TrackerReport {
             description: tracker.description.clone(),
             observed_at: report.observed_at,
             identity: report.identity,
+            assessment: super::assess(&report.metrics, super::DEFAULT_LOW_THRESHOLD),
             metrics: report.metrics,
             attributes: report.attributes,
         }
@@ -183,6 +194,7 @@ mod tests {
             label: "Quota".into(),
             kind: MetricKind::Quota,
             tier: MetricTier::Detail,
+            fallback: false,
             unit: "request".into(),
             used: None,
             remaining: Some(2.0),

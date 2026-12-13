@@ -40,4 +40,9 @@ as USD are converted from cents to dollars; other amounts retain their credit
 units. Disabled extra usage is omitted. Detailed output includes available
 per-model and OAuth app weekly windows.
 
+The tracker's [assessment](../usage.md#assessment) follows the five-hour and
+weekly windows. Extra usage is marked `"fallback": true` because it is spent
+only after a window runs out, so it does not decide the assessment. Per-model
+weekly windows are detail metrics and do not decide it either.
+
 These subscription endpoints are not a stable public API and may change.

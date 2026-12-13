@@ -129,6 +129,7 @@ fn metric(id: &str, label: &str, unit: &str, kind: MetricKind, tier: MetricTier)
         unit: unit.into(),
         kind,
         tier,
+        fallback: false,
         used: None,
         remaining: None,
         limit: None,

@@ -248,6 +248,7 @@ fn into_report(payload: Payload, region: Region) -> Result<UsageReport, TrackerE
                 label: format!("{label} ({})", unit.to_uppercase()),
                 kind: MetricKind::Balance,
                 tier,
+                fallback: false,
                 unit: unit.into(),
                 value: Some(value),
                 used: None,

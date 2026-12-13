@@ -224,6 +224,7 @@ fn metric(
         label: label.into(),
         kind: MetricKind::Quota,
         tier,
+        fallback: false,
         unit: "percent".into(),
         used: Some(used),
         remaining: Some(100.0 - used),
@@ -339,6 +340,7 @@ fn parse_report(payload: Value) -> Result<UsageReport, TrackerError> {
                     label: "Extra usage".into(),
                     kind: MetricKind::Quota,
                     tier: MetricTier::Primary,
+                    fallback: true,
                     unit: if usd { "usd" } else { "credit" }.into(),
                     used,
                     remaining: limit.zip(used).map(|(l, u)| (l - u).max(0.0)),
@@ -707,6 +709,10 @@ mod tests {
             assert_eq!(credit["used"], 12.34);
             assert_eq!(credit["limit"], 50.0);
             assert_eq!(credit["unit"], "usd");
+            assert_eq!(credit["fallback"], true);
+            let assessment = &json["data"]["trackers"][0]["assessment"];
+            assert!(assessment["status"].is_string());
+            assert_ne!(assessment["limiting_metric"], "extra-usage");
             let human = crate::presentation::human::render(&envelope);
             assert!(human.stdout.contains("personal:"));
             assert!(human.stdout.contains("work:"));

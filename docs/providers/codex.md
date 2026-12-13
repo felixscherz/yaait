@@ -40,3 +40,8 @@ summary also includes the credit balance when available. Credits have no
 assumed currency. Detailed output includes code review usage. JSON keeps the
 metric IDs `primary` and `secondary` for compatibility; their labels are
 `5-hour limit` and `Weekly limit`.
+
+The tracker's [assessment](../usage.md#assessment) follows the 5-hour and
+weekly limits. The credit balance is marked `"fallback": true` because credits
+are spent only after a limit runs out, so an empty balance does not make the
+tracker exhausted.

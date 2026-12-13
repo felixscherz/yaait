@@ -506,6 +506,7 @@ mod tests {
                         label: "Requests".into(),
                         kind: MetricKind::Counter,
                         tier: MetricTier::Primary,
+                        fallback: false,
                         unit: "request".into(),
                         used: None,
                         remaining: None,
@@ -520,6 +521,7 @@ mod tests {
                         label: "Tokens".into(),
                         kind: MetricKind::Counter,
                         tier: MetricTier::Detail,
+                        fallback: false,
                         unit: "token".into(),
                         used: None,
                         remaining: None,
@@ -700,6 +702,15 @@ mod tests {
             .unwrap();
         assert_eq!(details.data.trackers[0].metrics.len(), 2);
         assert_eq!(details.data.trackers[0].metrics[1].id, "tokens");
+        // Both views carry the same verdict; counters alone cannot decide it.
+        assert_eq!(
+            summary.data.trackers[0].assessment,
+            details.data.trackers[0].assessment
+        );
+        assert_eq!(
+            details.data.trackers[0].assessment.status,
+            crate::AssessmentStatus::Unknown
+        );
     }
 
     #[tokio::test]

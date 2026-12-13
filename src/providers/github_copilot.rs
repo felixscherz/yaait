@@ -319,6 +319,7 @@ fn quota_metric(
         } else {
             MetricTier::Detail
         },
+        fallback: false,
         unit: "request".into(),
         used: None,
         remaining: snapshot.remaining,

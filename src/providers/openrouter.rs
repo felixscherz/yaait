@@ -129,6 +129,7 @@ fn metric(id: &str, label: &str, unit: &str, kind: MetricKind, tier: MetricTier)
         unit: unit.into(),
         kind,
         tier,
+        fallback: false,
         used: None,
         remaining: None,
         limit: None,
@@ -479,9 +480,21 @@ mod tests {
             assert!(!encoded.contains("secret"));
             let rendered = human::render(&envelope);
             assert!(rendered.stderr.is_empty());
-            assert!(rendered.stdout.contains("personal:"));
+            assert!(
+                rendered.stdout.contains("personal (low, 12% left):"),
+                "{}",
+                rendered.stdout
+            );
             assert!(rendered.stdout.contains("work:"));
             assert!(rendered.stdout.contains("used: $88.00 of $100.00"));
+            assert_eq!(
+                decoded["data"]["trackers"][0]["assessment"]["status"],
+                "low"
+            );
+            assert_eq!(
+                decoded["data"]["trackers"][0]["assessment"]["limiting_metric"],
+                "key-budget"
+            );
             assert_eq!(
                 decoded["data"]["trackers"][0]["metrics"][0]["remaining"],
                 12.0
