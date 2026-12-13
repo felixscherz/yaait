@@ -268,7 +268,7 @@ struct QuotaSnapshot {
     entitlement: Option<f64>,
     percent_remaining: Option<f64>,
     #[serde(default)]
-    unlimited: bool,
+    unlimited: Option<bool>,
 }
 
 impl CopilotResponse {
@@ -310,7 +310,7 @@ fn quota_metric(
     resets_at: Option<DateTime<Utc>>,
 ) -> UsageMetric {
     let mut attributes = Map::new();
-    if snapshot.unlimited {
+    if snapshot.unlimited == Some(true) {
         // Unlimited quotas report zero entitlement and remaining. Those are not
         // real amounts, so the budget is left unknown instead of exhausted.
         attributes.insert("unlimited".into(), Value::Bool(true));
@@ -318,7 +318,7 @@ fn quota_metric(
     if let Some(percent) = snapshot.percent_remaining {
         attributes.insert("percent_remaining".into(), Value::from(percent));
     }
-    let (remaining, limit) = if snapshot.unlimited {
+    let (remaining, limit) = if snapshot.unlimited == Some(true) {
         (None, None)
     } else {
         (
