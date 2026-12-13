@@ -33,6 +33,14 @@ pub struct Assessment {
     /// not exhausted or when any blocking metric has no known reset.
     pub available_again_at: Option<DateTime<Utc>>,
     pub low_threshold: f64,
+    /// The earliest projected run-out among the counted metrics. `null`
+    /// without a projection that runs out. See
+    /// [`summarize_projections`](super::summarize_projections).
+    #[serde(default)]
+    pub projected_exhaustion_at: Option<DateTime<Utc>>,
+    /// Whether any counted quota is projected to run out before its reset.
+    #[serde(default)]
+    pub exhausts_before_reset: Option<bool>,
 }
 
 enum Headroom {
@@ -105,6 +113,8 @@ fn assess_metrics(metrics: &[UsageMetric], low_threshold: f64) -> Assessment {
         remaining_ratio: None,
         available_again_at: None,
         low_threshold,
+        projected_exhaustion_at: None,
+        exhausts_before_reset: None,
     };
 
     let exhausted: Vec<_> = entries
@@ -331,6 +341,8 @@ mod tests {
                 remaining_ratio: None,
                 available_again_at: None,
                 low_threshold: DEFAULT_LOW_THRESHOLD,
+                projected_exhaustion_at: None,
+                exhausts_before_reset: None,
             }
         );
         assert_eq!(
@@ -464,6 +476,8 @@ mod tests {
                 remaining_ratio: None,
                 available_again_at: None,
                 low_threshold: DEFAULT_LOW_THRESHOLD,
+                projected_exhaustion_at: None,
+                exhausts_before_reset: None,
             }
         );
     }
@@ -492,7 +506,9 @@ mod tests {
                 "limiting_metric": null,
                 "remaining_ratio": null,
                 "available_again_at": null,
-                "low_threshold": 0.2
+                "low_threshold": 0.2,
+                "projected_exhaustion_at": null,
+                "exhausts_before_reset": null
             })
         );
     }

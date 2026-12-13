@@ -545,7 +545,29 @@ impl App {
         }
         // Recorded only for fetches, never for cache hits. History is a side
         // effect: failing to record it never fails usage.
-        if let Err(error) = self.history.record(&events, (self.clock)()) {
+        let mut history_error = self.history.record(&events, (self.clock)()).err();
+        // One read for every reported tracker. Without it reports carry no
+        // projections, and usage still succeeds.
+        let now = (self.clock)();
+        let tracker_ids: Vec<TrackerId> = reports.iter().map(|report| report.id.clone()).collect();
+        match self
+            .history
+            .projection_samples(&tracker_ids, now - crate::PROJECTION_LOOKBACK)
+        {
+            Ok(mut samples) => {
+                reports = reports
+                    .into_iter()
+                    .map(|report| {
+                        let history = samples.remove(report.id.as_str()).unwrap_or_default();
+                        report.with_projections(&history, now)
+                    })
+                    .collect();
+            }
+            Err(error) => {
+                history_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = history_error {
             discovery.warnings.push(history_warning(error));
         }
         reports.sort_by(|a, b| a.id.cmp(&b.id));
@@ -689,7 +711,7 @@ fn normalize_report(mut report: UsageReport) -> UsageReport {
 fn history_warning(error: TrackerError) -> TrackerError {
     TrackerError::new(
         "history_unavailable",
-        "could not update the usage history; reports are not affected",
+        "could not update or read the usage history; reports are not affected",
     )
     .detail("cause", error.message)
 }
@@ -725,6 +747,9 @@ mod tests {
         fail: std::sync::Mutex<BTreeSet<String>>,
         /// Trackers whose fetches return a report that fails validation.
         invalid: std::sync::Mutex<BTreeSet<String>>,
+        /// Percentage used of a five-hour window that resets in three hours,
+        /// by tracker. Trackers not listed report no window.
+        windows: std::sync::Mutex<BTreeMap<String, f64>>,
     }
 
     #[async_trait]
@@ -771,6 +796,9 @@ mod tests {
                 return Err(TrackerError::new("authentication_failed", "token rejected"));
             }
             let mut report = fake_report();
+            if let Some(used) = self.windows.lock().unwrap().get(ctx.tracker.id.as_str()) {
+                report.metrics.push(window(*used, report.observed_at));
+            }
             if self
                 .invalid
                 .lock()
@@ -822,6 +850,29 @@ mod tests {
                     attributes: Map::new(),
                 },
             ],
+            attributes: Map::new(),
+        }
+    }
+
+    fn window(used: f64, observed_at: DateTime<Utc>) -> UsageMetric {
+        use chrono::{DurationRound, SubsecRound};
+        let resets_at = (observed_at + chrono::Duration::hours(3))
+            .duration_trunc(chrono::Duration::minutes(1))
+            .unwrap()
+            .trunc_subsecs(0);
+        UsageMetric {
+            id: "window".into(),
+            label: "Five-hour window".into(),
+            kind: MetricKind::Quota,
+            tier: MetricTier::Primary,
+            fallback: false,
+            unit: "percent".into(),
+            used: Some(used),
+            remaining: Some(100.0 - used),
+            limit: Some(100.0),
+            value: None,
+            period: Some("5h".into()),
+            resets_at: Some(resets_at),
             attributes: Map::new(),
         }
     }
@@ -1531,5 +1582,106 @@ mod tests {
             .unwrap();
         assert!(result.data.trackers.is_empty());
         assert_eq!(result.errors.len(), 1);
+    }
+
+    /// Records a report with only the five-hour window for `id`, observed
+    /// `age` ago with the tracker's current configuration.
+    fn seed_window(app: &App, id: &str, used: f64, age: chrono::Duration) {
+        let manifest = app.registry.load_manifest(&id.parse().unwrap()).unwrap();
+        let observed_at = Utc::now() - age;
+        let mut report = fake_report();
+        report.observed_at = observed_at;
+        report.metrics = vec![window(used, observed_at + age)];
+        app.history
+            .record(
+                &[HistoryEvent::Observation {
+                    tracker_id: manifest.id.clone(),
+                    provider: manifest.provider.clone(),
+                    generation: manifest.updated_at,
+                    report,
+                }],
+                observed_at,
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_projects_each_tracker_from_its_own_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = FileRegistry::new(crate::AppPaths::isolated(temp.path()));
+        let provider = Arc::new(FakeProvider::default());
+        let offset = Arc::new(std::sync::Mutex::new(chrono::Duration::zero()));
+        let app = app_with_offset(registry, provider.clone(), offset);
+        for id in ["personal", "work"] {
+            add_good(&app, id).await;
+        }
+        // Personal burned 30 points in the past hour; work none.
+        provider
+            .windows
+            .lock()
+            .unwrap()
+            .extend([("personal".to_owned(), 40.0), ("work".to_owned(), 20.0)]);
+        seed_window(&app, "personal", 10.0, chrono::Duration::hours(1));
+        seed_window(&app, "work", 20.0, chrono::Duration::hours(1));
+
+        let options = UsageOptions {
+            details: true,
+            max_age: chrono::Duration::zero(),
+        };
+        let result = app.usage(&[], options).await.unwrap();
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        let [personal, work] = &result.data.trackers[..] else {
+            panic!("two reports expected");
+        };
+        let projection = |report: &TrackerReport, id: &str| {
+            report
+                .metrics
+                .iter()
+                .find(|metric| metric.id == id)
+                .unwrap()
+                .projection
+                .clone()
+        };
+
+        let busy = projection(personal, "window").unwrap();
+        assert_eq!(busy.status, crate::ProjectionStatus::Ok);
+        assert_eq!(busy.sample_count, 2);
+        assert!((busy.rate_per_hour.unwrap() - 30.0).abs() < 0.01);
+        // 60 points left at 30 an hour: two hours, before the reset in three.
+        assert_eq!(busy.exhausts_before_reset, Some(true));
+        let window_metric = personal.metrics.iter().find(|m| m.id == "window").unwrap();
+        assert_eq!(
+            busy.window_started_at,
+            Some(window_metric.resets_at.unwrap() - chrono::Duration::hours(5))
+        );
+        // 40% used, about 40% of the window elapsed.
+        assert!((busy.pace.unwrap() - 1.0).abs() < 0.02, "{:?}", busy.pace);
+        assert_eq!(
+            personal.assessment.projected_exhaustion_at,
+            busy.projected_exhaustion_at
+        );
+        assert_eq!(personal.assessment.exhausts_before_reset, Some(true));
+        assert_eq!(
+            personal.assessment.status,
+            crate::AssessmentStatus::Available
+        );
+
+        let idle = projection(work, "window").unwrap();
+        assert_eq!(idle.rate_per_hour, Some(0.0));
+        assert_eq!(idle.projected_exhaustion_at, None);
+        assert_eq!(idle.exhausts_before_reset, Some(false));
+        assert_eq!(work.assessment.exhausts_before_reset, Some(false));
+
+        // Counters are never projected.
+        assert_eq!(projection(personal, "requests"), None);
+        assert_eq!(projection(personal, "tokens"), None);
+
+        // A cached report is projected the same way, as the latest sample.
+        let cached = app
+            .usage(&[], max_age(chrono::Duration::hours(1)))
+            .await
+            .unwrap();
+        assert!(cached.data.trackers[0].cached);
+        assert_eq!(projection(&cached.data.trackers[0], "window"), Some(busy));
     }
 }

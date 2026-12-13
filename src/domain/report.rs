@@ -98,8 +98,31 @@ pub struct TrackerReport {
     pub stale: bool,
     pub identity: Option<Identity>,
     pub assessment: super::Assessment,
-    pub metrics: Vec<UsageMetric>,
+    pub metrics: Vec<ReportMetric>,
     pub attributes: Map<String, Value>,
+    /// The tracker configuration the report was fetched with: the manifest's
+    /// `updated_at`.
+    #[serde(skip)]
+    pub generation: DateTime<Utc>,
+}
+
+/// A metric in a tracker report, with its projection when one was made.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReportMetric {
+    #[serde(flatten)]
+    pub metric: UsageMetric,
+    /// Omitted when the history could not be read or the metric is never
+    /// projected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection: Option<super::Projection>,
+}
+
+impl std::ops::Deref for ReportMetric {
+    type Target = UsageMetric;
+
+    fn deref(&self) -> &UsageMetric {
+        &self.metric
+    }
 }
 
 impl TrackerReport {
@@ -119,9 +142,45 @@ impl TrackerReport {
                 report.accepts_requests,
                 super::DEFAULT_LOW_THRESHOLD,
             ),
-            metrics: report.metrics,
+            metrics: report
+                .metrics
+                .into_iter()
+                .map(|metric| ReportMetric {
+                    metric,
+                    projection: None,
+                })
+                .collect(),
             attributes: report.attributes,
+            generation: tracker.updated_at,
         }
+    }
+
+    /// Projects each metric from `history`, earlier samples of this tracker
+    /// keyed by metric ID, and summarizes the projections in the assessment.
+    /// A projection never changes the assessment's status.
+    pub fn with_projections(
+        mut self,
+        history: &std::collections::BTreeMap<String, Vec<super::ProjectionSample>>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        for metric in &mut self.metrics {
+            let samples = history.get(&metric.id).map_or(&[][..], Vec::as_slice);
+            metric.projection = super::project(
+                &metric.metric,
+                self.observed_at,
+                self.generation,
+                samples,
+                now,
+            );
+        }
+        let (exhaustion, before_reset) = super::summarize_projections(
+            self.metrics
+                .iter()
+                .map(|metric| (&metric.metric, metric.projection.as_ref())),
+        );
+        self.assessment.projected_exhaustion_at = exhaustion;
+        self.assessment.exhausts_before_reset = before_reset;
+        self
     }
 
     /// Records where the report came from and how old it is at `now`.

@@ -69,6 +69,15 @@ yaait history --tracker claude-work --since 24h
 See [History](https://felixscherz.github.io/yaait/usage/#history) for the
 options and the database schema.
 
+From that history, `usage` projects how fast each budget is used and when it
+runs out: JSON metrics carry a `projection` with `rate_per_hour`,
+`projected_exhaustion_at`, `exhausts_before_reset`, and `pace` (usage compared
+with time elapsed in the window), and the human report adds a line such as
+`pace: 1.4x — runs out in ~2 hours, before reset`. Projections are linear,
+use the past 24 hours of the current window, and need `usage` to run
+regularly to collect samples. See
+[Projections](https://felixscherz.github.io/yaait/usage/#projections).
+
 ## Supported providers
 
 | Provider | Reports | Setup guide |

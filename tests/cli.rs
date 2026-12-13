@@ -541,7 +541,9 @@ fn litellm_budget_exceeded_is_successful_in_human_and_json_usage() {
                         "limiting_metric": "budget",
                         "remaining_ratio": 0.0,
                         "available_again_at": null,
-                        "low_threshold": 0.2
+                        "low_threshold": 0.2,
+                        "projected_exhaustion_at": null,
+                        "exhausts_before_reset": null
                     })
                 );
                 let active = trackers
@@ -555,7 +557,9 @@ fn litellm_budget_exceeded_is_successful_in_human_and_json_usage() {
                         "limiting_metric": "budget",
                         "remaining_ratio": 0.8,
                         "available_again_at": null,
-                        "low_threshold": 0.2
+                        "low_threshold": 0.2,
+                        "projected_exhaustion_at": null,
+                        "exhausts_before_reset": null
                     })
                 );
             } else {
@@ -1866,6 +1870,19 @@ fn an_unwritable_history_warns_but_usage_succeeds() {
         "{stderr}"
     );
 
+    // Without history there is nothing to project from, so no projection.
+    for id in ["litellm-a", "litellm-b"] {
+        let tracker = usage_entry(&response, id);
+        assert!(
+            tracker["metrics"][0].get("projection").is_none(),
+            "{tracker}"
+        );
+        assert_eq!(
+            tracker["assessment"]["projected_exhaustion_at"],
+            Value::Null
+        );
+    }
+
     // Reading the history is the command's job, so there it is an error.
     let response = run_history(home.path(), &[], 1);
     assert_eq!(response["errors"][0]["code"], "history_unavailable");
@@ -1969,4 +1986,166 @@ fn usage_and_history_report_the_same_observation_time() {
             serde_json::from_value(recorded["observed_at"].clone()).unwrap();
         assert_eq!(from_usage, from_history, "{id}");
     }
+}
+
+/// Records a LiteLLM budget observation for `id` as if fetched `age` ago with
+/// the tracker's current configuration.
+#[cfg(unix)]
+fn seed_budget_history(home: &std::path::Path, id: &str, used: f64, age: chrono::Duration) {
+    use yaait::{HistoryEvent, HistoryStore, MetricKind, MetricTier, UsageMetric, UsageReport};
+
+    let observed_at = chrono::Utc::now() - age;
+    let mut attributes = serde_json::Map::new();
+    attributes.insert("scope".into(), Value::String("key".into()));
+    let report = UsageReport {
+        observed_at,
+        accepts_requests: None,
+        identity: None,
+        metrics: vec![UsageMetric {
+            id: "budget".into(),
+            label: "Key budget".into(),
+            kind: MetricKind::Quota,
+            tier: MetricTier::Primary,
+            fallback: false,
+            unit: "usd".into(),
+            used: Some(used),
+            remaining: Some(10.0 - used),
+            limit: Some(10.0),
+            value: None,
+            period: None,
+            resets_at: None,
+            attributes,
+        }],
+        attributes: serde_json::Map::new(),
+    };
+    HistoryStore::new(isolated_paths(home).history_file())
+        .record(
+            &[HistoryEvent::Observation {
+                tracker_id: id.parse().unwrap(),
+                provider: "litellm".parse().unwrap(),
+                generation: generation(home, id),
+                report,
+            }],
+            observed_at,
+        )
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_projects_run_out_per_tracker_from_its_own_history() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    // Two keys of one provider with the same current spend: $2 of $10.
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[("budget-busy", "sk-active"), ("budget-new", "sk-active")],
+    );
+    // Only the busy key spent a dollar in the past hour.
+    seed_budget_history(home.path(), "budget-busy", 1.0, chrono::Duration::hours(1));
+
+    for details in [false, true] {
+        let mut args = vec!["--refresh"];
+        if details {
+            args.push("--details");
+        }
+        let response = run_usage(home.path(), &args, 0);
+        assert_eq!(response["schema_version"], 2);
+
+        let budget = |tracker: &Value| {
+            tracker["metrics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|metric| metric["id"] == "budget")
+                .unwrap()
+                .clone()
+        };
+        let busy = usage_entry(&response, "budget-busy");
+        let projection = &budget(busy)["projection"];
+        assert_eq!(projection["status"], "ok", "{busy}");
+        // The seeded sample, the one `add` fetched, and one per earlier run.
+        assert_eq!(projection["sample_count"], if details { 4 } else { 3 });
+        let rate = projection["rate_per_hour"].as_f64().unwrap();
+        assert!((rate - 1.0).abs() < 0.01, "{rate}");
+        let observed_at: chrono::DateTime<chrono::Utc> =
+            busy["observed_at"].as_str().unwrap().parse().unwrap();
+        let exhausts_at: chrono::DateTime<chrono::Utc> = projection["projected_exhaustion_at"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ahead = exhausts_at - observed_at;
+        assert!(
+            ahead > chrono::Duration::minutes(470) && ahead < chrono::Duration::minutes(481),
+            "{ahead}"
+        );
+        // No reset or window length is known for this budget.
+        assert_eq!(projection["exhausts_before_reset"], Value::Null);
+        assert_eq!(projection["window_started_at"], Value::Null);
+        assert_eq!(projection["pace"], Value::Null);
+        assert_eq!(
+            busy["assessment"]["projected_exhaustion_at"],
+            projection["projected_exhaustion_at"]
+        );
+        assert_eq!(busy["assessment"]["exhausts_before_reset"], Value::Null);
+        // A projection never changes the status.
+        assert_eq!(busy["assessment"]["status"], "available");
+
+        // The new key has only the report `add` fetched moments ago.
+        let new = usage_entry(&response, "budget-new");
+        let projection = &budget(new)["projection"];
+        assert_eq!(
+            *projection,
+            serde_json::json!({
+                "status": "insufficient_data",
+                "sample_count": if details { 3 } else { 2 },
+                "sampled_from": projection["sampled_from"],
+                "rate_per_hour": null,
+                "projected_exhaustion_at": null,
+                "exhausts_before_reset": null,
+                "window_started_at": null,
+                "pace": null
+            })
+        );
+        assert_eq!(new["assessment"]["projected_exhaustion_at"], Value::Null);
+        // Counters are never projected.
+        if details {
+            let spend = new["metrics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == "spend");
+            assert!(spend.unwrap().get("projection").is_none());
+        }
+    }
+
+    let human = |details: bool| {
+        let mut command = yaait_in(home.path());
+        command.args(["usage", "--refresh"]);
+        if details {
+            command.arg("--details");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let summary = human(false);
+    assert!(
+        summary.contains("budget-busy:\n    used: $2.00 of $10.00 (20.0%)\n    runs out in ~8 hours at current rate\n"),
+        "{summary}"
+    );
+    assert!(!summary.contains("insufficient"), "{summary}");
+    let details = human(true);
+    assert!(
+        details.contains("runs out in ~8 hours at current rate"),
+        "{details}"
+    );
+    // Each run adds a sample, but they are all minutes apart.
+    assert!(
+        details.contains("projection: insufficient data (5 samples)"),
+        "{details}"
+    );
 }

@@ -200,6 +200,8 @@ mod tests {
             remaining_ratio: ratio,
             available_again_at: None,
             low_threshold: 0.2,
+            projected_exhaustion_at: None,
+            exhausts_before_reset: None,
         }
     }
 

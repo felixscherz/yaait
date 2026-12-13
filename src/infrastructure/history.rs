@@ -6,6 +6,7 @@
 //! stored as `NULL`, never as zero.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -20,8 +21,11 @@ use serde_json::{Map, Value};
 
 use crate::{
     HistoryData, HistoryEvent, HistoryFailure, HistoryMetric, HistoryObservation, HistoryQuery,
-    Identity, TrackerError, TrackerId,
+    Identity, ProjectionSample, TrackerError, TrackerId,
 };
+
+/// Samples for projections by tracker ID, then metric ID, oldest first.
+pub type ProjectionSamples = BTreeMap<String, BTreeMap<String, Vec<ProjectionSample>>>;
 
 use super::registry::{set_private_dir, set_private_file};
 
@@ -359,6 +363,66 @@ impl HistoryStore {
             observations,
             failures,
         })
+    }
+
+    /// Returns the quota and balance samples of `trackers` observed at or
+    /// after `since`, keyed by tracker ID and then metric ID, oldest first,
+    /// in one read. A missing database has no samples and is not created.
+    pub fn projection_samples(
+        &self,
+        trackers: &[TrackerId],
+        since: DateTime<Utc>,
+    ) -> Result<ProjectionSamples, TrackerError> {
+        let mut result = ProjectionSamples::new();
+        if trackers.is_empty() || !self.exists()? {
+            return Ok(result);
+        }
+        let connection = self.open(Access::Read)?;
+        let mut values: Vec<SqlValue> = trackers
+            .iter()
+            .map(|id| SqlValue::Text(id.as_str().to_owned()))
+            .collect();
+        values.push(SqlValue::Text(timestamp(since)));
+        let rows = connection
+            .prepare(&format!(
+                "SELECT o.tracker_id, s.metric_id, o.tracker_generation, o.observed_at,
+                    s.used, s.remaining, s.limit_value, s.value, s.resets_at
+                 FROM observations o JOIN metric_samples s ON s.observation_id = o.id
+                 WHERE o.tracker_id IN ({})
+                    AND o.observed_at >= ?{}
+                    AND s.kind IN ('quota', 'balance')
+                 ORDER BY o.observed_at, o.id",
+                placeholders(1, trackers.len()),
+                values.len()
+            ))
+            .map_err(unavailable)?
+            .query_map(params_from_iter(values.iter()), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    ProjectionSample {
+                        generation: optional_time(row, 2)?,
+                        observed_at: time(row, 3)?,
+                        used: row.get(4)?,
+                        remaining: row.get(5)?,
+                        limit: row.get(6)?,
+                        value: row.get(7)?,
+                        resets_at: optional_time(row, 8)?,
+                    },
+                ))
+            })
+            .map_err(unavailable)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(unavailable)?;
+        for (tracker, metric, sample) in rows {
+            result
+                .entry(tracker)
+                .or_default()
+                .entry(metric)
+                .or_default()
+                .push(sample);
+        }
+        Ok(result)
     }
 
     fn exists(&self) -> Result<bool, TrackerError> {

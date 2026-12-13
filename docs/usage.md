@@ -142,6 +142,12 @@ that fail to report have no assessment; their error is reported instead.
   tracker. It is `null` for other statuses, and when the reset time is unknown,
   for example for an empty balance or a LiteLLM budget without a reset date.
 - `low_threshold` is the ratio below which a tracker is `low`.
+- `projected_exhaustion_at` is the earliest time any counted metric is
+  projected to run out, and `exhausts_before_reset` is `true` when any counted
+  quota is projected to run out before it resets, `false` when every counted
+  quota is known to last until its reset, and `null` otherwise. See
+  [Projections](#projections). They never change `status`, and `check`
+  ignores them.
 
 The rules:
 
@@ -504,6 +510,95 @@ sqlite3 "$(yaait --format json debug | jq -r .data.history_file)" "
     AND o.observed_at >= strftime('%Y-%m-%dT%H:%M:%f000Z', 'now', '-1 day')
   ORDER BY o.observed_at"
 ```
+
+## Projections
+
+yaait projects when each budget runs out from the history it records. Every
+quota and balance in a `usage` report has a `projection`:
+
+```json
+"projection": {
+  "status": "ok",
+  "sample_count": 7,
+  "sampled_from": "2026-12-13T10:30:00.000000Z",
+  "rate_per_hour": 9.5,
+  "projected_exhaustion_at": "2026-12-13T16:12:00Z",
+  "exhausts_before_reset": true,
+  "window_started_at": "2026-12-13T10:00:00Z",
+  "pace": 1.4
+}
+```
+
+- `status` is `ok`, or `insufficient_data` when there are too few samples to
+  compute a rate. Then the rate and run-out fields are `null`.
+- `sample_count` is the number of samples used, the current report included,
+  and `sampled_from` is the oldest of them.
+- `rate_per_hour` is how fast the metric is used, in its unit per hour, such
+  as percentage points or dollars. For a balance it is how fast the balance
+  falls.
+- `projected_exhaustion_at` is when nothing is left at that rate, counted from
+  the report's `observed_at`. It is `null` when the rate is zero or the
+  remaining amount is unknown. A metric that is already used up shows its
+  `observed_at`.
+- `exhausts_before_reset` is `true` when the metric runs out before
+  `resets_at`, `false` when it lasts until then, including at a rate of zero,
+  and `null` without a reset time or a rate. Balances never reset, so theirs
+  is always `null`.
+- `window_started_at` is when the current window began: `resets_at` minus the
+  length the metric's `period` states, such as `5h`, `18000s`, `7d`, or
+  `month`. A `month` is the calendar month before `resets_at`.
+- `pace` compares the share of the limit used with the share of the window
+  that has passed. `1.0` uses exactly the budget by the reset; `1.4` uses it
+  40% faster and runs out early; `0.6` leaves some unused. It needs a limit, a
+  reset time, and a window length, and is `null` otherwise. Pace needs no
+  history, so it is shown with `insufficient_data` too.
+
+How the rate is computed:
+
+- Only samples of the same tracker, with the same `tracker_generation`, count,
+  so a reconfigured tracker starts over. Each tracker is projected from its
+  own history, even when several share a provider.
+- Only samples of the current window count: the same `resets_at`, give or take
+  five minutes, and no reset in between. Usage that falls marks a reset, and a
+  balance that rises marks a top-up; samples before it are ignored.
+- Only samples from the past 24 hours count, so a monthly budget reflects
+  recent use rather than the month's average.
+- The rate is the change from the oldest to the newest sample, divided by the
+  time between them. It needs at least two samples at least 15 minutes apart.
+- A sample with an unknown amount ends the window; it is never read as zero.
+- The report itself, fetched or cached, is the newest sample.
+
+The projection is linear: it assumes the recent rate continues. A burst of use
+makes it pessimistic, and a quiet stretch makes it optimistic. Samples are
+only recorded when yaait fetches a report, so projections need `usage` or
+`check` to run regularly, for example every few minutes from a hook or a
+timer. Reports served from the cache add no samples.
+
+Fallback metrics, such as Claude Code extra usage or Codex credits, spend
+counters, and quotas without any known amount have no `projection`. When the
+history can't be read, no metric has one and `usage` warns
+`history_unavailable`.
+
+The default human view adds a line to primary metrics whose projection is
+`ok`:
+
+```text
+claude-work:
+    Five-hour window:
+        used: 70 of 100 percent (70.0%)
+        resets_at: 2026-12-13 15:00:00Z (in 3 hours)
+        pace: 1.4x — runs out in ~2 hours, before reset
+    Weekly window:
+        used: 20 of 100 percent (20.0%)
+        resets_at: 2026-12-16 12:00:00Z (in 3 days)
+        pace: 0.6x — lasts until reset
+deepseek:
+    Balance: $12.50
+        runs out in ~9 days at current rate
+```
+
+`--details` also shows projections without enough data, such as
+`projection: insufficient data (1 sample)`.
 
 ## Automated setup
 

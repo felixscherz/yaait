@@ -82,12 +82,22 @@ fn render_usage(data: &Value, options: Options) -> String {
         let single = sorted.len() == 1;
         let observed_at = text(tracker, "observed_at");
         for metric in sorted {
-            let lines = metric_lines(metric, observed_at);
-            if single || metric.get("value").is_some() {
+            let mut lines = metric_lines(metric, observed_at);
+            let projection = projection_line(metric, observed_at, options.details);
+            if metric.get("value").is_some() {
+                for line in lines {
+                    push_line(&mut out, 4, &line);
+                }
+                if let Some(projection) = projection {
+                    push_line(&mut out, 8, &projection);
+                }
+            } else if single {
+                lines.extend(projection);
                 for line in lines {
                     push_line(&mut out, 4, &line);
                 }
             } else {
+                lines.extend(projection);
                 let label = text(metric, "label").unwrap_or("metric");
                 push_line(&mut out, 4, &format!("{label}:"));
                 for line in lines {
@@ -418,6 +428,72 @@ fn metric_lines(metric: &Value, observed_at: Option<&str>) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+/// One line on a metric's projection: pace and expected run-out when the
+/// projection is ok, and with `details` also when there is too little data.
+fn projection_line(metric: &Value, observed_at: Option<&str>, details: bool) -> Option<String> {
+    let projection = metric.get("projection")?;
+    match text(projection, "status")? {
+        "ok" => {}
+        "insufficient_data" if details => {
+            let count = projection
+                .get("sample_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let noun = if count == 1 { "sample" } else { "samples" };
+            return Some(format!("projection: insufficient data ({count} {noun})"));
+        }
+        _ => return None,
+    }
+    let runs_out = text(projection, "projected_exhaustion_at")
+        .zip(observed_at)
+        .and_then(|(at, observed_at)| {
+            let at = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+            let observed = chrono::DateTime::parse_from_rfc3339(observed_at).ok()?;
+            Some(approximate_in(at.signed_duration_since(observed)))
+        });
+    let idle = number(projection, "rate_per_hour") == Some(0.0);
+    let outcome = if metric.get("value").is_some() {
+        match runs_out {
+            Some(when) => Some(format!("runs out {when} at current rate")),
+            None if idle => Some("not decreasing".into()),
+            None => None,
+        }
+    } else {
+        match (
+            projection
+                .get("exhausts_before_reset")
+                .and_then(Value::as_bool),
+            runs_out,
+        ) {
+            (Some(true), Some(when)) => Some(format!("runs out {when}, before reset")),
+            (Some(false), _) => Some("lasts until reset".into()),
+            (_, Some(when)) => Some(format!("runs out {when} at current rate")),
+            (_, None) if idle => Some("no recent usage".into()),
+            _ => None,
+        }
+    };
+    let pace = number(projection, "pace").map(|pace| format!("pace: {pace:.1}x"));
+    match (pace, outcome) {
+        (Some(pace), Some(outcome)) => Some(format!("{pace} \u{2014} {outcome}")),
+        (pace, outcome) => pace.or(outcome),
+    }
+}
+
+/// A rough time ahead in its largest unit, such as "in ~2 days".
+fn approximate_in(duration: chrono::Duration) -> String {
+    let seconds = duration.num_seconds();
+    let rounded = |unit: i64| (seconds as f64 / unit as f64).round() as i64;
+    if seconds < 60 {
+        "now".into()
+    } else if seconds >= 86_400 {
+        format!("in ~{}", time_unit(rounded(86_400), "day"))
+    } else if seconds >= 3_600 {
+        format!("in ~{}", time_unit(rounded(3_600), "hour"))
+    } else {
+        format!("in ~{}", time_unit(rounded(60), "minute"))
+    }
 }
 
 fn render_tracker_list(data: &Value) -> String {
@@ -1119,5 +1195,153 @@ mod tests {
         assert_eq!(fmt_threshold(0.125), "12.5%");
         assert_eq!(fmt_threshold(0.2), "20%");
         assert_eq!(fmt_threshold(0.2001), "20.01%");
+    }
+
+    fn projection(status: &str, extra: Value) -> Value {
+        let mut projection = json!({
+            "status": status,
+            "sample_count": 1,
+            "sampled_from": "2026-12-13T12:00:00Z",
+            "rate_per_hour": null,
+            "projected_exhaustion_at": null,
+            "exhausts_before_reset": null,
+            "window_started_at": null,
+            "pace": null
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            projection[key] = value.clone();
+        }
+        projection
+    }
+
+    fn projected_usage(details: bool) -> Rendered {
+        let window = |id: &str, label: &str, used: f64, projection: Value| {
+            json!({
+                "id": id,
+                "label": label,
+                "kind": "quota",
+                "tier": "primary",
+                "unit": "percent",
+                "used": used,
+                "remaining": 100.0 - used,
+                "limit": 100.0,
+                "resets_at": "2026-12-16T12:00:00Z",
+                "projection": projection
+            })
+        };
+        let data = json!({"trackers": [
+            {
+                "id": "claude-work",
+                "observed_at": "2026-12-13T12:00:00Z",
+                "metrics": [
+                    window("five-hour", "Five-hour window", 70.0, projection("ok", json!({
+                        "sample_count": 4,
+                        "rate_per_hour": 15.0,
+                        "projected_exhaustion_at": "2026-12-15T12:00:00Z",
+                        "exhausts_before_reset": true,
+                        "pace": 1.4
+                    }))),
+                    window("seven-day", "Weekly window", 20.0, projection("ok", json!({
+                        "sample_count": 4,
+                        "rate_per_hour": 0.1,
+                        "projected_exhaustion_at": "2026-12-20T00:00:00Z",
+                        "exhausts_before_reset": false,
+                        "pace": 0.62
+                    }))),
+                ]
+            },
+            {
+                "id": "claude-personal",
+                "observed_at": "2026-12-13T12:00:00Z",
+                "metrics": [
+                    window("five-hour", "Five-hour window", 10.0, projection("insufficient_data", json!({"pace": 0.5}))),
+                ]
+            },
+            {
+                "id": "deepseek",
+                "observed_at": "2026-12-13T12:00:00Z",
+                "metrics": [{
+                    "id": "balance-usd",
+                    "label": "Balance",
+                    "kind": "balance",
+                    "tier": "primary",
+                    "unit": "usd",
+                    "value": 12.5,
+                    "projection": projection("ok", json!({
+                        "sample_count": 2,
+                        "rate_per_hour": 0.05,
+                        "projected_exhaustion_at": "2026-12-22T09:00:00Z"
+                    }))
+                }]
+            }
+        ]});
+        render_with(&envelope("usage", data), Options { details })
+    }
+
+    #[test]
+    fn usage_shows_pace_and_run_out_for_ok_projections() {
+        assert_eq!(
+            projected_usage(false).stdout,
+            "claude-work:\n    Five-hour window:\n        used: 70 of 100 percent (70.0%)\n        resets_at: 2026-12-16 12:00:00Z (in 3 days)\n        pace: 1.4x \u{2014} runs out in ~2 days, before reset\n    Weekly window:\n        used: 20 of 100 percent (20.0%)\n        resets_at: 2026-12-16 12:00:00Z (in 3 days)\n        pace: 0.6x \u{2014} lasts until reset\nclaude-personal:\n    used: 10 of 100 percent (10.0%)\n    resets_at: 2026-12-16 12:00:00Z (in 3 days)\ndeepseek:\n    Balance: $12.50\n        runs out in ~9 days at current rate"
+        );
+    }
+
+    #[test]
+    fn usage_details_show_projections_without_enough_data() {
+        let stdout = projected_usage(true).stdout;
+        assert!(
+            stdout.contains("    resets_at: 2026-12-16 12:00:00Z (in 3 days)\n    projection: insufficient data (1 sample)\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("pace: 1.4x \u{2014} runs out in ~2 days, before reset"));
+    }
+
+    #[test]
+    fn projection_lines_cover_idle_and_unknown_resets() {
+        let quota =
+            |projection: Value| json!({"kind": "quota", "used": 1.0, "projection": projection});
+        let at = Some("2026-12-13T12:00:00Z");
+        let idle = quota(projection("ok", json!({"rate_per_hour": 0.0})));
+        assert_eq!(
+            projection_line(&idle, at, false).as_deref(),
+            Some("no recent usage")
+        );
+        let no_reset = quota(projection(
+            "ok",
+            json!({
+                "rate_per_hour": 2.0,
+                "projected_exhaustion_at": "2026-12-13T12:40:00Z"
+            }),
+        ));
+        assert_eq!(
+            projection_line(&no_reset, at, false).as_deref(),
+            Some("runs out in ~40 minutes at current rate")
+        );
+        let exhausted = quota(projection(
+            "ok",
+            json!({
+                "rate_per_hour": 2.0,
+                "projected_exhaustion_at": "2026-12-13T12:00:00Z",
+                "exhausts_before_reset": true
+            }),
+        ));
+        assert_eq!(
+            projection_line(&exhausted, at, false).as_deref(),
+            Some("runs out now, before reset")
+        );
+        let flat_balance = json!({"kind": "balance", "value": 3.0,
+            "projection": projection("ok", json!({"rate_per_hour": 0.0}))});
+        assert_eq!(
+            projection_line(&flat_balance, at, false).as_deref(),
+            Some("not decreasing")
+        );
+        let none = json!({"kind": "quota", "used": 1.0});
+        assert_eq!(projection_line(&none, at, true), None);
+        let few = quota(projection("insufficient_data", json!({"sample_count": 0})));
+        assert_eq!(projection_line(&few, at, false), None);
+        assert_eq!(
+            projection_line(&few, at, true).as_deref(),
+            Some("projection: insufficient data (0 samples)")
+        );
     }
 }
