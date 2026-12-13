@@ -171,8 +171,11 @@ check failed: 1 of 3 trackers pass, all required
 
 The JSON response uses the standard envelope with `"command": "check"`. Its
 `ok` field says whether every selected tracker reported, not whether the check
-passed; `data.passed` says that. Tracker errors are in `errors`, attributed to
-the tracker.
+passed; `data.passed` says that. `data.outcome` is `passed`, `failed`, or
+`undecided`, matching exit statuses `0`, `3`, and `1`; `undecided` means
+trackers that failed to report could have changed the result. Tracker errors
+are in `errors`, attributed to the tracker when known. An error that isn't
+attributed to a tracker leaves a check without `--any` undecided.
 
 ```json
 {
@@ -182,6 +185,7 @@ the tracker.
   "partial": false,
   "data": {
     "passed": false,
+    "outcome": "failed",
     "mode": "all",
     "min_remaining": 0.2,
     "trackers": [

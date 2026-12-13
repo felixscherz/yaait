@@ -1,7 +1,7 @@
 //! A pass/fail verdict over trackers' assessments, for `yaait check`.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Assessment, AssessmentStatus, TrackerError, TrackerReport};
 
@@ -50,9 +50,21 @@ pub struct TrackerCheck {
     pub observed_at: Option<DateTime<Utc>>,
 }
 
+/// The result of a check over all selected trackers.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    /// Trackers that failed to report could have changed the result.
+    Undecided,
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct CheckData {
+    /// `true` only when `outcome` is `passed`.
     pub passed: bool,
+    pub outcome: CheckOutcome,
     pub mode: CheckMode,
     pub min_remaining: Option<f64>,
     pub trackers: Vec<TrackerCheck>,
@@ -141,15 +153,31 @@ pub fn evaluate_check(
         })
     }));
     trackers.sort_by(|a, b| a.id.cmp(&b.id));
-    let passed = match criteria.mode {
-        CheckMode::All => !trackers.is_empty() && trackers.iter().all(|t| t.passed),
-        CheckMode::Any => trackers.iter().any(|t| t.passed),
-    };
+    let outcome = check_outcome(&trackers, !errors.is_empty(), criteria.mode);
     CheckData {
-        passed,
+        passed: outcome == CheckOutcome::Passed,
+        outcome,
         mode: criteria.mode,
         min_remaining: criteria.min_remaining,
         trackers,
+    }
+}
+
+/// Decides the check from the trackers that reported, and leaves it
+/// `undecided` when any error, attributed to a tracker or not, could change
+/// the result.
+fn check_outcome(trackers: &[TrackerCheck], any_error: bool, mode: CheckMode) -> CheckOutcome {
+    let reported = || {
+        trackers
+            .iter()
+            .filter(|tracker| tracker.reason != Some(CheckReason::Error))
+    };
+    match mode {
+        CheckMode::All if reported().any(|tracker| !tracker.passed) => CheckOutcome::Failed,
+        CheckMode::Any if reported().any(|tracker| tracker.passed) => CheckOutcome::Passed,
+        _ if any_error => CheckOutcome::Undecided,
+        CheckMode::All if !trackers.is_empty() => CheckOutcome::Passed,
+        _ => CheckOutcome::Failed,
     }
 }
 
@@ -277,5 +305,68 @@ mod tests {
         assert_eq!(all.trackers[0].provider, "litellm");
         let empty = evaluate_check(&[], &[], &criteria(None, false));
         assert!(!empty.passed);
+        assert_eq!(empty.outcome, CheckOutcome::Failed);
+    }
+
+    fn entry(id: &str, reason: Option<CheckReason>) -> TrackerCheck {
+        TrackerCheck {
+            id: id.into(),
+            provider: "litellm".into(),
+            passed: reason.is_none(),
+            reason,
+            assessment: None,
+            observed_at: None,
+        }
+    }
+
+    #[test]
+    fn outcomes_are_decided_unless_errors_could_change_them() {
+        use CheckMode::{All, Any};
+        use CheckOutcome::{Failed, Passed, Undecided};
+        let pass = || entry("pass", None);
+        let fail = || entry("fail", Some(CheckReason::Exhausted));
+        let errored = || entry("broken", Some(CheckReason::Error));
+        let cases = [
+            (vec![pass()], false, All, Passed),
+            (vec![fail()], false, All, Failed),
+            (vec![pass(), fail()], false, Any, Passed),
+            (vec![fail()], false, Any, Failed),
+            (vec![], false, All, Failed),
+            (vec![fail(), errored()], true, All, Failed),
+            (vec![pass(), errored()], true, All, Undecided),
+            (vec![pass(), errored()], true, Any, Passed),
+            (vec![fail(), errored()], true, Any, Undecided),
+        ];
+        for (trackers, any_error, mode, expected) in cases {
+            assert_eq!(
+                check_outcome(&trackers, any_error, mode),
+                expected,
+                "{mode:?} {trackers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_without_a_tracker_id_leave_all_mode_undecided() {
+        let unattributed = [TrackerError::new(
+            "storage_error",
+            "could not read trackers",
+        )];
+        // No tracker entries but an error: never a pass.
+        let data = evaluate_check(&[], &unattributed, &criteria(None, false));
+        assert!(data.trackers.is_empty());
+        assert_eq!(data.outcome, CheckOutcome::Undecided);
+        assert!(!data.passed);
+        // Every attributed tracker passing does not outweigh the error.
+        let trackers = [entry("pass", None)];
+        assert_eq!(
+            check_outcome(&trackers, true, CheckMode::All),
+            CheckOutcome::Undecided
+        );
+        // Under --any, a pass still decides it.
+        assert_eq!(
+            check_outcome(&trackers, true, CheckMode::Any),
+            CheckOutcome::Passed
+        );
     }
 }
