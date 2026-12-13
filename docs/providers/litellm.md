@@ -18,6 +18,8 @@ The reporting window can be `7d`, `30d`, or `90d`; it defaults to `30d`.
 The default view shows the key budget, or the user budget when the key has
 none. Without either budget, it shows spend since the start of the calendar
 month instead. Detailed counters cover the reporting window.
+If the monthly spend total is unavailable, the default view falls back to spend
+for the configured reporting window; remaining budget stays unknown.
 URLs without a scheme use HTTPS. Include `http://` for a local plaintext
 proxy. The virtual key must be able to read key information, user information,
 and aggregated spend. Some deployments require the `get_spend_routes`
