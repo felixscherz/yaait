@@ -630,13 +630,17 @@ mod tests {
                 &[],
                 UsageOptions {
                     details: true,
-                    cache: CachePolicy::Refresh,
+                    max_age: chrono::Duration::zero(),
                 },
             )
             .await
             .unwrap();
-        assert_eq!(result.data.trackers.len(), 1);
+        // The failed tracker's cached report stays as a stale fallback.
+        assert_eq!(result.data.trackers.len(), 2);
         assert_eq!(result.data.trackers[0].id.as_str(), "personal");
+        assert!(!result.data.trackers[0].stale);
+        assert_eq!(result.data.trackers[1].id.as_str(), "work");
+        assert!(result.data.trackers[1].stale && result.data.trackers[1].cached);
         let envelope = Envelope::usage(result.data, result.warnings, result.errors);
         assert_eq!(envelope.exit_code(), 2);
         assert_eq!(envelope.errors[0].tracker_id.as_deref(), Some("work"));

@@ -27,6 +27,7 @@ yaait usage --details                   # All metrics
 yaait --format json usage --details     # Structured report with all metrics
 yaait usage --tracker copilot-work      # One subscription
 yaait usage --refresh                   # Fetch fresh data
+yaait usage --max-age 30s               # Accept cached data up to 30 seconds old
 ```
 
 The default view shows primary budgets and reset times when available. Low and
@@ -43,13 +44,69 @@ litellm-work (low, 12% left):
     used: $35.20 of $40.00 (88.0%)
 ```
 
-Each tracker caches reports for five minutes. `observed_at` records the actual
-fetch time, including for cached results. Unknown budgets stay unknown.
+Unknown budgets stay unknown. See [Data freshness](#data-freshness) for how
+long reports are cached and what happens when a fetch fails.
 
 JSON output is one schema-versioned document. Human output goes to stdout;
 warnings and errors go to stderr. Exit statuses are `0` for success, `1` for
 failure, and `2` for partial usage results. `yaait check` also uses `3`; see
 [Checking budgets](#checking-budgets).
+
+## Data freshness
+
+Each tracker caches its last report. By default, a report up to five minutes
+old is served from the cache instead of fetching it again. `--max-age` sets
+that limit for `usage` and `check`:
+
+```sh
+yaait usage --max-age 30s     # Fetch reports older than 30 seconds
+yaait usage --max-age 1h      # Accept reports up to an hour old
+yaait usage --max-age 0       # Always fetch, the same as --refresh
+```
+
+`--max-age` takes a whole number followed by `s`, `m`, or `h`, or `0`.
+`--refresh` and `--max-age` can't be combined.
+
+Every tracker report in the JSON output says how fresh it is:
+
+```json
+"observed_at": "2026-09-15T09:12:00Z",
+"cached": true,
+"age_seconds": 125,
+"stale": false
+```
+
+- `observed_at` is when the provider was queried, also for cached reports.
+- `cached` is `true` when the report was served from the cache rather than
+  fetched for this response.
+- `age_seconds` is the time since `observed_at` in whole seconds, rounded down.
+- `stale` is `true` when the fetch failed and the report is the last one that
+  succeeded, as described below.
+
+When a fetch fails, `usage` still includes the tracker's last cached report if
+it was observed in the past 24 hours, with `"stale": true` and `"cached":
+true`. The fetch error is still reported in `errors` for that tracker, so the
+response is partial and exits `2`. Older reports aren't used, and a failed
+fetch never replaces or deletes the cached report. `check` never relies on a
+stale report: the tracker fails with reason `error`.
+
+The default human view flags stale reports next to the tracker ID, after any
+low or exhausted status. `--details` also shows when each report was observed
+and whether it was fetched, cached, or stale:
+
+```text
+copilot-personal:
+    observed: 2026-09-15 09:10:00Z (cached, 2 minutes ago)
+    used: 5,647 of 10,000 requests (56.5%)
+    resets_at: 2026-10-01 00:00:00Z (in 15 days, 14 hours)
+copilot-work (stale, observed 3 hours ago):
+    observed: 2026-09-15 06:12:00Z (stale, 3 hours ago)
+    used: 120 of 300 requests (40.0%)
+    resets_at: 2026-10-01 00:00:00Z (in 15 days, 17 hours)
+```
+
+The default view leaves out the `observed:` lines. The fetch error is printed
+on stderr.
 
 ## Assessment
 
@@ -120,7 +177,8 @@ yaait --format json check --min-remaining 10%
 ```
 
 It collects usage like `yaait usage`, including the five-minute cache, so
-`--refresh` fetches fresh data.
+`--refresh` fetches fresh data and `--max-age` sets how old a cached report may
+be. See [Data freshness](#data-freshness).
 
 A tracker passes when its [assessment](#assessment) is `available` or `low`.
 Other trackers fail with a reason:
@@ -201,7 +259,9 @@ attributed to a tracker leaves a check without `--any` undecided.
           "available_again_at": null,
           "low_threshold": 0.2
         },
-        "observed_at": "2026-09-15T09:12:00Z"
+        "observed_at": "2026-09-15T09:12:00Z",
+        "cached": true,
+        "age_seconds": 42
       },
       {
         "id": "copilot-work",
@@ -215,7 +275,9 @@ attributed to a tracker leaves a check without `--any` undecided.
           "available_again_at": "2026-10-01T00:00:00Z",
           "low_threshold": 0.2
         },
-        "observed_at": "2026-09-15T09:12:00Z"
+        "observed_at": "2026-09-15T09:12:00Z",
+        "cached": true,
+        "age_seconds": 42
       }
     ]
   },
@@ -224,8 +286,10 @@ attributed to a tracker leaves a check without `--any` undecided.
 }
 ```
 
-A tracker that failed to report has `"reason": "error"` and `null` for
-`assessment` and `observed_at`.
+`cached` and `age_seconds` mean the same as in [usage
+reports](#data-freshness). A tracker that failed to report has `"reason":
+"error"` and `null` for `assessment`, `observed_at`, `cached`, and
+`age_seconds`, even when `usage` would show a stale report for it.
 
 ### In scripts and hooks
 

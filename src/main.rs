@@ -10,9 +10,8 @@ use dialoguer::Select;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use yaait::{
-    AddRequest, App, AppPaths, CachePolicy, CheckCriteria, CheckMode, FileRegistry,
-    ProviderDescriptor, ProviderId, SetupFieldKind, SetupInput, TrackerError, TrackerId,
-    UsageOptions,
+    AddRequest, App, AppPaths, CheckCriteria, CheckMode, FileRegistry, ProviderDescriptor,
+    ProviderId, SetupFieldKind, SetupInput, TrackerError, TrackerId, UsageOptions,
     application::{RemovedData, ServiceResult},
     presentation::{Envelope, human},
     providers::{
@@ -26,7 +25,7 @@ use yaait::{
     name = "yaait",
     version,
     about = "Track AI usage and remaining budgets across providers and subscriptions",
-    after_help = "Getting started:\n  1. Discover providers:     yaait providers list\n  2. Inspect setup fields:   yaait providers describe github-copilot\n  3. Add a subscription:     yaait add --provider github-copilot copilot-personal\n  4. Check remaining usage:  yaait usage\n\nEach tracker represents one subscription or API account. Add another tracker\nwith a different ID for a work subscription or another account, even for the\nsame provider. Interactive setup prompts for the provider's credentials.\nFor automated setup, pass --input - to read a JSON object from stdin; use\nproviders describe <PROVIDER_ID> to discover the required fields.\n\nReporting:\n  yaait usage --tracker copilot-personal  Report one tracker\n  yaait usage --refresh                  Fetch fresh usage instead of cached data\n  yaait usage --details                  Include all available metrics\n  yaait --format json usage --details    Detailed structured output for agents\n\nChecking budgets (exit 0 = pass, 3 = fail, 1 = error):\n  yaait check                            Every enabled tracker has budget left\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --any                      At least one tracker has budget left\n\nRun yaait <COMMAND> --help for command options, or yaait providers --help\nfor provider discovery commands."
+    after_help = "Getting started:\n  1. Discover providers:     yaait providers list\n  2. Inspect setup fields:   yaait providers describe github-copilot\n  3. Add a subscription:     yaait add --provider github-copilot copilot-personal\n  4. Check remaining usage:  yaait usage\n\nEach tracker represents one subscription or API account. Add another tracker\nwith a different ID for a work subscription or another account, even for the\nsame provider. Interactive setup prompts for the provider's credentials.\nFor automated setup, pass --input - to read a JSON object from stdin; use\nproviders describe <PROVIDER_ID> to discover the required fields.\n\nReporting:\n  yaait usage --tracker copilot-personal  Report one tracker\n  yaait usage --refresh                  Fetch fresh usage instead of cached data\n  yaait usage --max-age 30s              Accept cached usage up to 30 seconds old\n  yaait usage --details                  Include all available metrics\n  yaait --format json usage --details    Detailed structured output for agents\n\nChecking budgets (exit 0 = pass, 3 = fail, 1 = error):\n  yaait check                            Every enabled tracker has budget left\n  yaait check --tracker claude-work --min-remaining 20%\n  yaait check --any                      At least one tracker has budget left\n\nRun yaait <COMMAND> --help for command options, or yaait providers --help\nfor provider discovery commands."
 )]
 struct Cli {
     /// Output format for command results
@@ -155,9 +154,14 @@ struct UsageArgs {
     /// Show only primary budget metrics
     #[arg(long, conflicts_with = "details")]
     primary: bool,
-    /// Bypass cached usage reports and query every selected tracker
-    #[arg(long)]
+    /// Bypass cached usage reports and query every selected tracker; the
+    /// same as --max-age 0
+    #[arg(long, conflicts_with = "max_age")]
     refresh: bool,
+    /// Serve cached reports up to this old, such as 30s, 5m, or 1h, and fetch
+    /// the rest; 0 always fetches [default: 5m]
+    #[arg(long, value_name = "DURATION", value_parser = yaait::parse_max_age)]
+    max_age: Option<chrono::Duration>,
 }
 
 #[derive(Args)]
@@ -176,9 +180,14 @@ struct CheckArgs {
     /// trackers with no ratio to compare, such as balances
     #[arg(long)]
     allow_unknown: bool,
-    /// Bypass cached usage reports and query every selected tracker
-    #[arg(long)]
+    /// Bypass cached usage reports and query every selected tracker; the
+    /// same as --max-age 0
+    #[arg(long, conflicts_with = "max_age")]
     refresh: bool,
+    /// Serve cached reports up to this old, such as 30s, 5m, or 1h, and fetch
+    /// the rest; 0 always fetches [default: 5m]
+    #[arg(long, value_name = "DURATION", value_parser = yaait::parse_max_age)]
+    max_age: Option<chrono::Duration>,
 }
 
 #[tokio::main]
@@ -208,7 +217,12 @@ async fn main() -> ExitCode {
             let message = message.strip_prefix("error: ").unwrap_or(message);
             let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
             let envelope = Envelope::failure("cli", TrackerError::invalid(message));
-            return emit(&envelope, requested_format(), false);
+            return emit(
+                &envelope,
+                requested_format(),
+                false,
+                human::Options::default(),
+            );
         }
     };
     let format = if cli.human {
@@ -218,12 +232,15 @@ async fn main() -> ExitCode {
     };
     let pretty = cli.pretty;
     let command_name = canonical_name(&cli.command);
+    let options = human::Options {
+        details: matches!(&cli.command, Command::Usage(args) if args.details),
+    };
     let result = run(cli).await;
     let envelope = match result {
         Ok(envelope) => envelope,
         Err(error) => Envelope::failure(command_name, error),
     };
-    emit(&envelope, format, pretty)
+    emit(&envelope, format, pretty, options)
 }
 
 async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
@@ -344,7 +361,7 @@ async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
                     &filters,
                     UsageOptions {
                         details: args.details,
-                        cache: cache_policy(args.refresh),
+                        max_age: max_age(args.refresh, args.max_age),
                     },
                 )
                 .await?;
@@ -359,7 +376,7 @@ async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
             let result = app
                 .check(
                     &filters,
-                    cache_policy(args.refresh),
+                    max_age(args.refresh, args.max_age),
                     CheckCriteria {
                         mode: if args.any {
                             CheckMode::Any
@@ -378,11 +395,11 @@ async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
     }
 }
 
-fn cache_policy(refresh: bool) -> CachePolicy {
+fn max_age(refresh: bool, max_age: Option<chrono::Duration>) -> chrono::Duration {
     if refresh {
-        CachePolicy::Refresh
+        chrono::Duration::zero()
     } else {
-        CachePolicy::Cached
+        max_age.unwrap_or(yaait::DEFAULT_CACHE_TTL)
     }
 }
 
@@ -630,7 +647,12 @@ fn requested_format() -> OutputFormat {
     format
 }
 
-fn emit(envelope: &Envelope, format: OutputFormat, pretty: bool) -> ExitCode {
+fn emit(
+    envelope: &Envelope,
+    format: OutputFormat,
+    pretty: bool,
+    options: human::Options,
+) -> ExitCode {
     match format {
         OutputFormat::Json => {
             let output = if pretty {
@@ -646,7 +668,7 @@ fn emit(envelope: &Envelope, format: OutputFormat, pretty: bool) -> ExitCode {
             }
         }
         OutputFormat::Human => {
-            let rendered = human::render(envelope);
+            let rendered = human::render_with(envelope, options);
             if !rendered.stdout.is_empty() {
                 println!("{}", rendered.stdout);
             }

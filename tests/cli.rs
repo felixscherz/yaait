@@ -656,14 +656,22 @@ fn litellm_without_a_budget_shows_spend_in_human_and_json_usage() {
                     assert_eq!(tracker["assessment"]["limiting_metric"], Value::Null);
                 }
             } else {
-                assert!(
-                    stdout.contains("litellm-personal:\n    Spend this month: $2.00"),
-                    "{stdout}"
-                );
-                assert!(
-                    stdout.contains("litellm-work:\n    Spend this month: $3.50"),
-                    "{stdout}"
-                );
+                // The detailed view says when and how each report was observed.
+                let observed = if details {
+                    "(fetched, under a minute ago)\n"
+                } else {
+                    ""
+                };
+                for (id, spend) in [("litellm-personal", "$2.00"), ("litellm-work", "$3.50")] {
+                    let header = format!("{id}:\n");
+                    let start = stdout.find(&header).expect(&stdout) + header.len();
+                    let block = &stdout[start..];
+                    assert_eq!(block.starts_with("    observed: "), details, "{stdout}");
+                    assert!(
+                        block.contains(&format!("{observed}    Spend this month: {spend}")),
+                        "{stdout}"
+                    );
+                }
                 assert_eq!(stdout.contains("Total tokens:"), details);
             }
         }
@@ -1263,4 +1271,271 @@ fn check_without_trackers_is_an_error_that_keeps_discovery_warnings() {
     let stderr = String::from_utf8(human.stderr).unwrap();
     assert!(stderr.contains("unknown_provider"), "{stderr}");
     assert!(stderr.contains("no_trackers"), "{stderr}");
+}
+
+/// Rewrites a tracker's cached report as if it had been observed `age` ago,
+/// and returns the rewritten report.
+#[cfg(unix)]
+fn age_cached_report(
+    home: &std::path::Path,
+    from: &str,
+    to: &str,
+    age: chrono::Duration,
+) -> yaait::UsageReport {
+    use yaait::ReportCache;
+
+    let paths = isolated_paths(home);
+    let mut report = ReportCache::new(paths.tracker_cache(&from.parse().unwrap()))
+        .load()
+        .unwrap();
+    report.observed_at = chrono::Utc::now() - age;
+    ReportCache::new(paths.tracker_cache(&to.parse().unwrap())).store(&report);
+    report
+}
+
+#[cfg(unix)]
+fn cached_report(home: &std::path::Path, id: &str) -> Option<yaait::UsageReport> {
+    yaait::ReportCache::new(isolated_paths(home).tracker_cache(&id.parse().unwrap())).load()
+}
+
+/// Runs `yaait --format json usage` and checks the exit status.
+#[cfg(unix)]
+fn run_usage(home: &std::path::Path, args: &[&str], code: i32) -> Value {
+    let output = yaait_in(home)
+        .args(["--format", "json", "usage"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[cfg(unix)]
+fn usage_entry<'a>(response: &'a Value, id: &str) -> &'a Value {
+    response["data"]["trackers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tracker| tracker["id"] == id)
+        .unwrap_or_else(|| panic!("{id} missing: {response}"))
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_max_age_decides_between_cached_and_fetched_reports() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(
+        home.path(),
+        &server,
+        &[("litellm-a", "sk-active"), ("litellm-b", "sk-active")],
+    );
+    for id in ["litellm-a", "litellm-b"] {
+        age_cached_report(home.path(), id, id, chrono::Duration::minutes(10));
+    }
+    let ten_minutes = 600..610;
+
+    // Both ten-minute-old reports are within an hour: served from cache.
+    let response = run_usage(home.path(), &["--max-age", "1h"], 0);
+    for id in ["litellm-a", "litellm-b"] {
+        let tracker = usage_entry(&response, id);
+        assert_eq!(tracker["cached"], true, "{id}");
+        assert_eq!(tracker["stale"], false, "{id}");
+        let age = tracker["age_seconds"].as_i64().unwrap();
+        assert!(ten_minutes.contains(&age), "{id}: {age}");
+    }
+    let human = yaait_in(home.path())
+        .args(["usage", "--details", "--max-age", "1h"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(stdout.starts_with("litellm-a:\n    observed: "), "{stdout}");
+    assert!(stdout.contains(" (cached, 10 minutes ago)\n"), "{stdout}");
+    // Staleness is the only freshness note in the default view.
+    let human = yaait_in(home.path())
+        .args(["usage", "--max-age", "1h"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(human.stdout).unwrap();
+    assert!(!stdout.contains("observed"), "{stdout}");
+    assert!(stdout.starts_with("litellm-a:\n"), "{stdout}");
+
+    // A tighter max-age fetches one tracker and leaves the other cached.
+    let response = run_usage(
+        home.path(),
+        &["--max-age", "30s", "--tracker", "litellm-a"],
+        0,
+    );
+    let fetched = usage_entry(&response, "litellm-a");
+    assert_eq!(fetched["cached"], false);
+    assert!(fetched["age_seconds"].as_i64().unwrap() < 5);
+    let response = run_usage(home.path(), &["--max-age", "1h"], 0);
+    assert_eq!(usage_entry(&response, "litellm-a")["cached"], true);
+    assert!(
+        usage_entry(&response, "litellm-a")["age_seconds"]
+            .as_i64()
+            .unwrap()
+            < 5
+    );
+    let other = usage_entry(&response, "litellm-b");
+    assert!(ten_minutes.contains(&other["age_seconds"].as_i64().unwrap()));
+
+    // The default five minutes fetches the ten-minute-old report.
+    let response = run_usage(home.path(), &[], 0);
+    assert_eq!(usage_entry(&response, "litellm-b")["cached"], false);
+
+    // Zero, like --refresh, always fetches, even a report seconds old.
+    for args in [&["--max-age", "0"][..], &["--refresh"]] {
+        let response = run_usage(home.path(), args, 0);
+        for id in ["litellm-a", "litellm-b"] {
+            assert_eq!(usage_entry(&response, id)["cached"], false, "{args:?}");
+        }
+    }
+    let response = run_check(home.path(), &["--max-age", "1h"], 0).0;
+    assert_eq!(check_entry(&response, "litellm-a")["cached"], true);
+    assert!(check_entry(&response, "litellm-a")["age_seconds"].is_i64());
+}
+
+#[cfg(unix)]
+#[test]
+fn usage_falls_back_to_a_recent_report_when_a_fetch_fails() {
+    let server = litellm_check_server();
+    let home = tempfile::tempdir().unwrap();
+    add_litellm_trackers(home.path(), &server, &[("litellm-active", "sk-active")]);
+    // Setup would reject the failing key, so register it directly and give
+    // it a cached report from three hours ago.
+    register_tracker(
+        home.path(),
+        "litellm-broken",
+        "litellm",
+        "sk-broken",
+        serde_json::json!({"base_url": server.base_url(), "window": "30d"}),
+    );
+    let cached = age_cached_report(
+        home.path(),
+        "litellm-active",
+        "litellm-broken",
+        chrono::Duration::hours(3),
+    );
+
+    let response = run_usage(home.path(), &["--max-age", "0"], 2);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["partial"], true);
+    let errors = response["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["tracker_id"], "litellm-broken");
+    let active = usage_entry(&response, "litellm-active");
+    assert_eq!(active["cached"], false);
+    assert_eq!(active["stale"], false);
+    let stale = usage_entry(&response, "litellm-broken");
+    assert_eq!(stale["stale"], true);
+    assert_eq!(stale["cached"], true);
+    let age = stale["age_seconds"].as_i64().unwrap();
+    assert!((10_800..10_810).contains(&age), "{age}");
+    let observed_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(stale["observed_at"].clone()).unwrap();
+    assert_eq!(observed_at, cached.observed_at);
+    assert!(stale["assessment"]["status"].is_string());
+    // The failed fetch did not touch the cache.
+    assert_eq!(
+        cached_report(home.path(), "litellm-broken"),
+        Some(cached.clone())
+    );
+
+    // A stale report alone is still partial.
+    run_usage(home.path(), &["--tracker", "litellm-broken"], 2);
+
+    for (details, observed) in [(false, None), (true, Some(" (stale, 3 hours ago)\n"))] {
+        let mut command = yaait_in(home.path());
+        command.arg("usage");
+        if details {
+            command.arg("--details");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stdout.contains("litellm-broken (stale, observed 3 hours ago):\n"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("litellm-active:\n"), "{stdout}");
+        assert_eq!(stdout.contains("observed: "), details, "{stdout}");
+        if let Some(observed) = observed {
+            assert!(stdout.contains(observed), "{stdout}");
+            assert!(
+                stdout.contains("litellm-active:\n    observed: "),
+                "{stdout}"
+            );
+        }
+        assert!(stderr.contains("litellm-broken"), "{stderr}");
+        assert!(!stdout.contains("sk-") && !stderr.contains("sk-"));
+    }
+
+    // check never trusts a stale report: the tracker fails with its error.
+    let output = yaait_in(home.path())
+        .args(["--format", "json", "check", "--tracker", "litellm-broken"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let broken = check_entry(&response, "litellm-broken");
+    assert_eq!(broken["reason"], "error");
+    assert_eq!(broken["assessment"], Value::Null);
+    assert_eq!(broken["cached"], Value::Null);
+    assert_eq!(response["errors"][0]["tracker_id"], "litellm-broken");
+
+    // A report older than a day is no fallback: only the error remains.
+    let old = age_cached_report(
+        home.path(),
+        "litellm-broken",
+        "litellm-broken",
+        chrono::Duration::hours(25),
+    );
+    let response = run_usage(home.path(), &["--tracker", "litellm-broken"], 1);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["partial"], false);
+    assert_eq!(response["data"]["trackers"], serde_json::json!([]));
+    assert_eq!(response["errors"][0]["tracker_id"], "litellm-broken");
+    assert_eq!(cached_report(home.path(), "litellm-broken"), Some(old));
+    let response = run_usage(home.path(), &[], 2);
+    assert_eq!(response["data"]["trackers"].as_array().unwrap().len(), 1);
+    assert_eq!(usage_entry(&response, "litellm-active")["stale"], false);
+}
+
+#[test]
+fn max_age_rejects_invalid_durations_and_conflicts_with_refresh() {
+    for command in ["usage", "check"] {
+        for value in ["30", "-5m", "1.5h", "5ms", "1d", "abc", ""] {
+            let output = yaait()
+                .args(["--format", "json", command])
+                .arg(format!("--max-age={value}"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{command} {value}");
+            let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(response["errors"][0]["code"], "invalid_input");
+            let message = response["errors"][0]["message"].as_str().unwrap();
+            assert!(message.contains("--max-age"), "{message}");
+            assert!(message.contains("30s, 5m, or 1h"), "{message}");
+        }
+        let output = yaait()
+            .args(["--format", "json", command, "--refresh", "--max-age", "5m"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["errors"][0]["code"], "invalid_input");
+        let message = response["errors"][0]["message"].as_str().unwrap();
+        assert!(
+            message.contains("--refresh") && message.contains("--max-age"),
+            "{message}"
+        );
+    }
 }

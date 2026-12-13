@@ -87,7 +87,15 @@ pub struct TrackerReport {
     pub provider: super::ProviderId,
     pub name: String,
     pub description: Option<String>,
+    /// When the provider was queried, also for reports served from cache.
     pub observed_at: DateTime<Utc>,
+    /// Whether the report was served from cache instead of fetched now.
+    pub cached: bool,
+    /// Whole seconds between `observed_at` and when the report was returned.
+    pub age_seconds: i64,
+    /// Whether the fetch failed and this is an older cached report kept as a
+    /// fallback. The fetch error is reported alongside it.
+    pub stale: bool,
     pub identity: Option<Identity>,
     pub assessment: super::Assessment,
     pub metrics: Vec<UsageMetric>,
@@ -102,6 +110,9 @@ impl TrackerReport {
             name: tracker.name.clone(),
             description: tracker.description.clone(),
             observed_at: report.observed_at,
+            cached: false,
+            age_seconds: 0,
+            stale: false,
             identity: report.identity,
             assessment: super::assess(
                 &report.metrics,
@@ -111,6 +122,14 @@ impl TrackerReport {
             metrics: report.metrics,
             attributes: report.attributes,
         }
+    }
+
+    /// Records where the report came from and how old it is at `now`.
+    pub fn with_freshness(mut self, cached: bool, stale: bool, now: DateTime<Utc>) -> Self {
+        self.cached = cached || stale;
+        self.stale = stale;
+        self.age_seconds = super::age_seconds(self.observed_at, now);
+        self
     }
 }
 

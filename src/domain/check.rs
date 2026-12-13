@@ -48,6 +48,10 @@ pub struct TrackerCheck {
     pub reason: Option<CheckReason>,
     pub assessment: Option<Assessment>,
     pub observed_at: Option<DateTime<Utc>>,
+    /// Whether the report came from cache; `None` for trackers that errored.
+    pub cached: Option<bool>,
+    /// The report's age in whole seconds; `None` for trackers that errored.
+    pub age_seconds: Option<i64>,
 }
 
 /// The result of a check over all selected trackers.
@@ -139,6 +143,8 @@ pub fn evaluate_check(
                 reason,
                 assessment: Some(report.assessment.clone()),
                 observed_at: Some(report.observed_at),
+                cached: Some(report.cached),
+                age_seconds: Some(report.age_seconds),
             }
         })
         .collect();
@@ -150,6 +156,8 @@ pub fn evaluate_check(
             reason: Some(CheckReason::Error),
             assessment: None,
             observed_at: None,
+            cached: None,
+            age_seconds: None,
         })
     }));
     trackers.sort_by(|a, b| a.id.cmp(&b.id));
@@ -316,6 +324,8 @@ mod tests {
             reason,
             assessment: None,
             observed_at: None,
+            cached: None,
+            age_seconds: None,
         }
     }
 

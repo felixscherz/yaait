@@ -53,13 +53,16 @@ impl ReportCache {
     /// Returns the cached report when it exists, was written in the current
     /// cache format, and was observed within `ttl`.
     pub fn fresh(&self, ttl: Duration, now: DateTime<Utc>) -> Option<UsageReport> {
+        self.load()
+            .filter(|report| now.signed_duration_since(report.observed_at) <= ttl)
+    }
+
+    /// Returns the cached report, however old, when it exists and was written
+    /// in the current cache format.
+    pub fn load(&self) -> Option<UsageReport> {
         let bytes = fs::read(&self.path).ok()?;
         let entry: Entry = serde_json::from_slice(&bytes).ok()?;
-        if entry.format_version != CACHE_FORMAT_VERSION {
-            return None;
-        }
-        let report = entry.report;
-        (now.signed_duration_since(report.observed_at) <= ttl).then_some(report)
+        (entry.format_version == CACHE_FORMAT_VERSION).then_some(entry.report)
     }
 
     /// Atomically replaces the cache entry with `report`.
@@ -127,6 +130,8 @@ mod tests {
             cache.fresh(DEFAULT_CACHE_TTL, observed_at + Duration::minutes(6)),
             None
         );
+        // An expired report can still be loaded, for example as a fallback.
+        assert_eq!(cache.load(), Some(report(observed_at)));
     }
 
     #[test]

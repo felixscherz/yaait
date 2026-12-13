@@ -50,6 +50,14 @@ yaait check --tracker claude-work --min-remaining 20%
 
 See [Checking budgets](https://felixscherz.github.io/yaait/usage/#checking-budgets).
 
+Reports are cached for five minutes. Pass `--max-age 30s` to `usage` or
+`check` to choose how old a cached report may be, or `--refresh` to always
+fetch. JSON reports say whether each report came from cache (`cached`) and how
+old it is (`age_seconds`). When a fetch fails, `usage` still shows the
+tracker's last report from the past 24 hours, marked `stale`, next to the
+error; `check` never relies on stale reports. See
+[Data freshness](https://felixscherz.github.io/yaait/usage/#data-freshness).
+
 ## Supported providers
 
 | Provider | Reports | Setup guide |

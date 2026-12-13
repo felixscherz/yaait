@@ -8,10 +8,21 @@ pub struct Rendered {
     pub stderr: String,
 }
 
+/// Choices that change the human output but are not part of the response.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// The detailed usage view, which also says where each report came from.
+    pub details: bool,
+}
+
 pub fn render(envelope: &Envelope) -> Rendered {
+    render_with(envelope, Options::default())
+}
+
+pub fn render_with(envelope: &Envelope, options: Options) -> Rendered {
     let stdout = match envelope.command.as_str() {
         "usage" => {
-            let rendered = render_usage(&envelope.data);
+            let rendered = render_usage(&envelope.data, options);
             if rendered.is_empty() && envelope.errors.is_empty() {
                 "no trackers configured\n".into()
             } else {
@@ -47,13 +58,18 @@ pub fn render(envelope: &Envelope) -> Rendered {
     }
 }
 
-fn render_usage(data: &Value) -> String {
+fn render_usage(data: &Value, options: Options) -> String {
     let mut out = String::new();
     let Some(trackers) = data.get("trackers").and_then(Value::as_array) else {
         return out;
     };
     for tracker in trackers {
         push_line(&mut out, 0, &tracker_header(tracker));
+        if options.details
+            && let Some(line) = observation_line(tracker)
+        {
+            push_line(&mut out, 4, &line);
+        }
         let Some(metrics) = tracker.get("metrics").and_then(Value::as_array) else {
             continue;
         };
@@ -175,21 +191,32 @@ fn fmt_threshold(ratio: f64) -> String {
     format!("{}%", percent.trim_end_matches('0').trim_end_matches('.'))
 }
 
-/// The tracker ID, annotated with its assessment when it needs attention.
+/// The tracker ID, annotated with its assessment when it needs attention and
+/// with its age when the report is a stale fallback.
 fn tracker_header(tracker: &Value) -> String {
     let id = text(tracker, "id").unwrap_or("unknown");
-    let Some(assessment) = tracker.get("assessment") else {
-        return format!("{id}:");
-    };
-    match text(assessment, "status") {
-        Some("low") => match number(assessment, "remaining_ratio") {
+    let notes: Vec<String> = [assessment_note(tracker), stale_note(tracker)]
+        .into_iter()
+        .flatten()
+        .collect();
+    if notes.is_empty() {
+        format!("{id}:")
+    } else {
+        format!("{id} ({}):", notes.join("; "))
+    }
+}
+
+fn assessment_note(tracker: &Value) -> Option<String> {
+    let assessment = tracker.get("assessment")?;
+    match text(assessment, "status")? {
+        "low" => Some(match number(assessment, "remaining_ratio") {
             Some(ratio) => {
                 let threshold = number(assessment, "low_threshold").unwrap_or(1.0);
-                format!("{id} (low, {} left):", fmt_share(ratio, threshold))
+                format!("low, {} left", fmt_share(ratio, threshold))
             }
-            None => format!("{id} (low):"),
-        },
-        Some("exhausted") => match text(assessment, "available_again_at") {
+            None => "low".into(),
+        }),
+        "exhausted" => Some(match text(assessment, "available_again_at") {
             Some(again) => {
                 let mut note = format!("exhausted until {}", fmt_timestamp(again));
                 if let Some(relative) = text(tracker, "observed_at")
@@ -197,12 +224,41 @@ fn tracker_header(tracker: &Value) -> String {
                 {
                     note.push_str(&format!(", {relative}"));
                 }
-                format!("{id} ({note}):")
+                note
             }
-            None => format!("{id} (exhausted):"),
-        },
-        _ => format!("{id}:"),
+            None => "exhausted".into(),
+        }),
+        _ => None,
     }
+}
+
+fn stale_note(tracker: &Value) -> Option<String> {
+    if tracker.get("stale").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some(match tracker.get("age_seconds").and_then(Value::as_i64) {
+        Some(age) => format!("stale, observed {}", describe_age(age)),
+        None => "stale".into(),
+    })
+}
+
+/// When the report was observed and whether it was fetched for this response.
+fn observation_line(tracker: &Value) -> Option<String> {
+    let observed_at = text(tracker, "observed_at")?;
+    let flag = |key| tracker.get(key).and_then(Value::as_bool) == Some(true);
+    let source = if flag("stale") {
+        "stale"
+    } else if flag("cached") {
+        "cached"
+    } else {
+        "fetched"
+    };
+    let mut line = format!("observed: {} ({source}", fmt_timestamp(observed_at));
+    if let Some(age) = tracker.get("age_seconds").and_then(Value::as_i64) {
+        line.push_str(&format!(", {}", describe_age(age)));
+    }
+    line.push(')');
+    Some(line)
 }
 
 /// A low tracker's remaining ratio as a whole percentage, rounded down and
@@ -524,9 +580,25 @@ fn describe_duration(duration: chrono::Duration) -> String {
     if duration < chrono::Duration::zero() {
         return "in the past".into();
     }
-    let seconds = duration.num_seconds();
+    match largest_units(duration.num_seconds()) {
+        Some(units) => format!("in {units}"),
+        None => "in under a minute".into(),
+    }
+}
+
+/// An age in whole seconds, such as "3 hours, 5 minutes ago".
+fn describe_age(seconds: i64) -> String {
+    match largest_units(seconds) {
+        Some(units) => format!("{units} ago"),
+        None => "under a minute ago".into(),
+    }
+}
+
+/// The two largest units of a duration of at least a minute, such as
+/// "14 hours, 32 minutes".
+fn largest_units(seconds: i64) -> Option<String> {
     if seconds < 60 {
-        return "in under a minute".into();
+        return None;
     }
     let (days, hours, minutes) = (seconds / 86_400, seconds / 3_600 % 24, seconds / 60 % 60);
     let mut parts = Vec::new();
@@ -540,7 +612,7 @@ fn describe_duration(duration: chrono::Duration) -> String {
         parts.push(time_unit(minutes, "minute"));
     }
     parts.truncate(2);
-    format!("in {}", parts.join(", "))
+    Some(parts.join(", "))
 }
 
 fn time_unit(value: i64, label: &str) -> String {
@@ -755,6 +827,48 @@ mod tests {
             "claude-personal:\nclaude-work (low, 12% left):\n\
              copilot-work (exhausted until 2026-10-01 00:00:00Z, in 3 days):\n\
              litellm-work (exhausted):\nlitellm-spend:"
+        );
+    }
+
+    #[test]
+    fn usage_flags_stale_reports_and_details_show_where_reports_came_from() {
+        let data = json!({"trackers": [
+            {
+                "id": "claude-work",
+                "observed_at": "2026-09-28T00:00:00Z",
+                "cached": true, "stale": false, "age_seconds": 125,
+                "assessment": {"status": "available", "limiting_metric": "five-hour",
+                    "remaining_ratio": 0.75, "available_again_at": null, "low_threshold": 0.2},
+                "metrics": []
+            },
+            {
+                "id": "copilot-work",
+                "observed_at": "2026-09-27T21:00:00Z",
+                "cached": true, "stale": true, "age_seconds": 10_860,
+                "assessment": {"status": "low", "limiting_metric": "premium-interactions",
+                    "remaining_ratio": 0.1, "available_again_at": null, "low_threshold": 0.2},
+                "metrics": []
+            },
+            {
+                "id": "litellm-work",
+                "observed_at": "2026-09-28T00:00:00Z",
+                "cached": false, "stale": false, "age_seconds": 0,
+                "metrics": []
+            }
+        ]});
+        let envelope = envelope("usage", data);
+        assert_eq!(
+            render(&envelope).stdout,
+            "claude-work:\n\
+             copilot-work (low, 10% left; stale, observed 3 hours, 1 minute ago):\n\
+             litellm-work:"
+        );
+        assert_eq!(
+            render_with(&envelope, Options { details: true }).stdout,
+            "claude-work:\n    observed: 2026-09-28 00:00:00Z (cached, 2 minutes ago)\n\
+             copilot-work (low, 10% left; stale, observed 3 hours, 1 minute ago):\n    \
+             observed: 2026-09-27 21:00:00Z (stale, 3 hours, 1 minute ago)\n\
+             litellm-work:\n    observed: 2026-09-28 00:00:00Z (fetched, under a minute ago)"
         );
     }
 

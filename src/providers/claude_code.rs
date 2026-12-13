@@ -736,13 +736,17 @@ mod tests {
                 &[],
                 crate::UsageOptions {
                     details: true,
-                    cache: CachePolicy::Refresh,
+                    max_age: chrono::Duration::zero(),
                 },
             )
             .await
             .unwrap();
-        assert_eq!(result.data.trackers.len(), 1);
+        // The failed tracker's cached report stays as a stale fallback.
+        assert_eq!(result.data.trackers.len(), 2);
         assert_eq!(result.data.trackers[0].id.as_str(), "personal");
+        assert!(!result.data.trackers[0].stale);
+        assert_eq!(result.data.trackers[1].id.as_str(), "work");
+        assert!(result.data.trackers[1].stale && result.data.trackers[1].cached);
         let envelope =
             crate::presentation::Envelope::usage(result.data, result.warnings, result.errors);
         assert!(envelope.partial);
@@ -753,7 +757,7 @@ mod tests {
         );
         let human = crate::presentation::human::render(&envelope);
         assert!(human.stderr.contains("expired or was rejected"));
-        assert!(!human.stdout.contains("work:"));
+        assert!(human.stdout.contains("work (stale, observed "));
         assert_eq!(envelope.exit_code(), 2);
         assert_eq!(envelope.errors[0].tracker_id.as_deref(), Some("work"));
         failure.assert_async().await;
