@@ -21,10 +21,6 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    pub fn discover() -> Result<Self, TrackerError> {
-        Self::discover_with_warnings().map(|(paths, _)| paths)
-    }
-
     /// Resolves the platform directories. On macOS the data directory follows
     /// `XDG_DATA_HOME` (default `~/.local/share`), and data in the former
     /// `~/Library/Application Support/yaait` is moved there; the warnings say

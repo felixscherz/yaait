@@ -633,11 +633,19 @@ directory:
 
 Earlier versions kept macOS data in `~/Library/Application Support/yaait`.
 The first command that finds data only there moves the whole directory to the
-new location and reports a `data_migrated` warning. If the move isn't
-possible, for example because another yaait command is changing data or the
-two directories are on different volumes, yaait keeps using the former
-directory and reports `data_migration_failed` until a later command can move
-it. If both directories hold data, yaait uses the new one and reports
+new location and reports a `data_migrated` warning. Any command does this,
+including `debug` and `list`. If the move isn't possible, yaait keeps using the
+former directory and reports `data_migration_failed`:
+
+- When another yaait command is changing data, yaait waits up to two seconds,
+  and a later command tries again (`details.retries` is `true`).
+- When the move can never succeed, the warning says to move the directory by
+  hand (`details.retries` is `false`). This happens when the directories are
+  on different volumes, when the new directory is a symbolic link, or when it
+  lies inside the former one.
+
+If both directories hold data, yaait uses the new one and reports
 `legacy_data_ignored` on every command until you move or remove the former
-directory. The cache stays in `~/Library/Caches/yaait`; it holds nothing that
+directory. A former directory that holds nothing but yaait's lock file is
+ignored without a warning. The cache stays in `~/Library/Caches/yaait`; it holds nothing that
 can't be fetched again.
