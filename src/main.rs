@@ -274,22 +274,27 @@ async fn main() -> ExitCode {
         details: matches!(&cli.command, Command::Usage(args) if args.details)
             || matches!(&cli.command, Command::History(args) if args.details),
     };
-    let result = run(cli).await;
-    let envelope = match result {
+    let mut path_warnings = Vec::new();
+    let result = run(cli, &mut path_warnings).await;
+    let mut envelope = match result {
         Ok(envelope) => envelope,
         Err(error) => Envelope::failure(command_name, error),
     };
+    // Notes about where the data directory is come first.
+    path_warnings.append(&mut envelope.warnings);
+    envelope.warnings = path_warnings;
     emit(&envelope, format, pretty, options)
 }
 
-async fn run(cli: Cli) -> Result<Envelope, TrackerError> {
+async fn run(cli: Cli, path_warnings: &mut Vec<TrackerError>) -> Result<Envelope, TrackerError> {
     let human = cli.human || matches!(cli.format, OutputFormat::Human);
     if let Command::Update(args) = &cli.command {
         let (data, warnings) =
             yaait::infrastructure::update::update(args.version.as_deref(), args.check).await?;
         return Ok(Envelope::success("update", data, warnings));
     }
-    let paths = AppPaths::discover()?;
+    let (paths, warnings) = AppPaths::discover_with_warnings()?;
+    *path_warnings = warnings;
     if matches!(&cli.command, Command::Debug) {
         return Ok(Envelope::success(
             "debug",

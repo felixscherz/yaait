@@ -1,17 +1,27 @@
 use std::process::Command;
 
+#[cfg(windows)]
 use directories::ProjectDirs;
 use serde_json::Value;
 
+/// A yaait command. Its home is a directory under the target dir, never the
+/// real user's, so no test reads, writes, or moves real tracker data.
 fn yaait() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_yaait"))
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli-home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_yaait"));
+    command
+        .env("HOME", home)
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME");
+    command
 }
 
 /// Paths the binary resolves for its data and cache when run by `yaait_in`.
 #[cfg(unix)]
 fn isolated_paths(home: &std::path::Path) -> yaait::AppPaths {
+    // Data follows XDG on every Unix; macOS keeps its cache in Library.
     let (data, cache) = if cfg!(target_os = "macos") {
-        ("Library/Application Support", "Library/Caches")
+        (".local/share", "Library/Caches")
     } else {
         (".local/share", ".cache")
     };
@@ -329,9 +339,11 @@ fn usage_metric_views_are_mutually_exclusive() {
     assert!(stderr.contains("cannot be used with"));
 }
 
+#[cfg(unix)]
 #[test]
 fn debug_shows_the_effective_application_directories() {
-    let output = yaait()
+    let home = tempfile::tempdir().unwrap();
+    let output = yaait_in(home.path())
         .args(["--format", "json", "debug"])
         .output()
         .unwrap();
@@ -339,9 +351,39 @@ fn debug_shows_the_effective_application_directories() {
     assert!(output.stderr.is_empty());
 
     let response: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let expected = ProjectDirs::from("", "", "yaait").unwrap();
+    let expected = isolated_paths(home.path());
     assert_eq!(response["command"], "debug");
     assert_eq!(response["ok"], true);
+    assert_eq!(response["warnings"], serde_json::json!([]));
+    assert_eq!(
+        response["data"]["app_dir"],
+        expected.data_root.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        response["data"]["cache_dir"],
+        expected.cache_root.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        response["data"]["history_file"],
+        expected
+            .data_root
+            .join("history.sqlite3")
+            .to_string_lossy()
+            .as_ref()
+    );
+}
+
+/// Windows keeps its platform directories; nothing is moved there.
+#[cfg(windows)]
+#[test]
+fn debug_shows_the_effective_application_directories() {
+    let output = yaait()
+        .args(["--format", "json", "debug"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let expected = ProjectDirs::from("", "", "yaait").unwrap();
     assert_eq!(
         response["data"]["app_dir"],
         expected.data_dir().to_string_lossy().as_ref()
@@ -349,14 +391,6 @@ fn debug_shows_the_effective_application_directories() {
     assert_eq!(
         response["data"]["cache_dir"],
         expected.cache_dir().to_string_lossy().as_ref()
-    );
-    assert_eq!(
-        response["data"]["history_file"],
-        expected
-            .data_dir()
-            .join("history.sqlite3")
-            .to_string_lossy()
-            .as_ref()
     );
 }
 
@@ -2148,4 +2182,54 @@ fn usage_projects_run_out_per_tracker_from_its_own_history() {
         details.contains("projection: insufficient data (5 samples)"),
         "{details}"
     );
+}
+
+/// On macOS, data in the former `~/Library/Application Support/yaait` moves to
+/// `$XDG_DATA_HOME/yaait` on the first run, and later runs say nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_moves_data_from_application_support_to_xdg_data_home() {
+    let home = tempfile::tempdir().unwrap();
+    let legacy = home.path().join("Library/Application Support/yaait");
+    // Data as an earlier yaait stored it.
+    let tracker = legacy.join("trackers/work");
+    std::fs::create_dir_all(&tracker).unwrap();
+    std::fs::write(legacy.join("history.sqlite3"), b"").unwrap();
+    let xdg = home.path().join("xdg-data");
+
+    let first = yaait_in(home.path())
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--format", "json", "debug"])
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(json["warnings"][0]["code"], "data_migrated");
+    assert_eq!(
+        json["data"]["app_dir"],
+        xdg.join("yaait").display().to_string()
+    );
+    assert!(!legacy.exists());
+    assert!(xdg.join("yaait/trackers/work").is_dir());
+    assert!(xdg.join("yaait/history.sqlite3").is_file());
+
+    let second = yaait_in(home.path())
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--format", "json", "debug"])
+        .output()
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(json["warnings"], serde_json::json!([]));
+
+    // Human output reports the move on stderr only.
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("history.sqlite3"), b"").unwrap();
+    let human = yaait_in(home.path())
+        .env("XDG_DATA_HOME", &xdg)
+        .arg("debug")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(human.stderr).unwrap();
+    assert!(stderr.contains("legacy_data_ignored"), "{stderr}");
+    assert!(!String::from_utf8(human.stdout).unwrap().contains("legacy"));
 }

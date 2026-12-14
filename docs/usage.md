@@ -472,9 +472,8 @@ before the configuration is saved.
 The history is a SQLite database, `history.sqlite3`, in the data directory.
 `yaait debug` prints its path as `history_file`. By default it is:
 
-- Linux: `$XDG_DATA_HOME/yaait/history.sqlite3`, or
+- Linux and macOS: `$XDG_DATA_HOME/yaait/history.sqlite3`, or
   `~/.local/share/yaait/history.sqlite3`
-- macOS: `~/Library/Application Support/yaait/history.sqlite3`
 - Windows: `%APPDATA%\yaait\data\history.sqlite3`
 
 The file is readable only by its owner. yaait doesn't prune it. Each fetch
@@ -620,6 +619,25 @@ printf '%s' '{"token":"…"}' | yaait add \
 ```
 
 See each provider guide for its input fields. The `providers describe` command
-also lists them. Tracker settings and credentials live in platform data
-directories. Run `yaait debug` to see the data and cache paths and the
+also lists them. Run `yaait debug` to see the data and cache paths and the
 [history](#history) file.
+
+## Data location
+
+Tracker settings, credentials, and the usage history live in the data
+directory:
+
+- Linux and macOS: `$XDG_DATA_HOME/yaait`, or `~/.local/share/yaait` when
+  `XDG_DATA_HOME` is unset or not an absolute path
+- Windows: `%APPDATA%\yaait\data`
+
+Earlier versions kept macOS data in `~/Library/Application Support/yaait`.
+The first command that finds data only there moves the whole directory to the
+new location and reports a `data_migrated` warning. If the move isn't
+possible, for example because another yaait command is changing data or the
+two directories are on different volumes, yaait keeps using the former
+directory and reports `data_migration_failed` until a later command can move
+it. If both directories hold data, yaait uses the new one and reports
+`legacy_data_ignored` on every command until you move or remove the former
+directory. The cache stays in `~/Library/Caches/yaait`; it holds nothing that
+can't be fetched again.

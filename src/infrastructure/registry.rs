@@ -22,12 +22,35 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn discover() -> Result<Self, TrackerError> {
+        Self::discover_with_warnings().map(|(paths, _)| paths)
+    }
+
+    /// Resolves the platform directories. On macOS the data directory follows
+    /// `XDG_DATA_HOME` (default `~/.local/share`), and data in the former
+    /// `~/Library/Application Support/yaait` is moved there; the warnings say
+    /// when that happened or could not happen.
+    pub fn discover_with_warnings() -> Result<(Self, Vec<TrackerError>), TrackerError> {
         let dirs = ProjectDirs::from("", "", "yaait")
             .ok_or_else(|| TrackerError::storage("could not resolve platform directories"))?;
-        Ok(Self {
-            data_root: dirs.data_dir().to_path_buf(),
-            cache_root: dirs.cache_dir().to_path_buf(),
-        })
+        let platform_data = dirs.data_dir().to_path_buf();
+        let (data_root, warnings) = if cfg!(target_os = "macos") {
+            let base = directories::BaseDirs::new()
+                .ok_or_else(|| TrackerError::storage("could not resolve the home directory"))?;
+            let target = super::data_dir::xdg_data_root(
+                base.home_dir(),
+                std::env::var_os("XDG_DATA_HOME").as_deref(),
+            );
+            super::data_dir::resolve(&platform_data, &target)
+        } else {
+            (platform_data, Vec::new())
+        };
+        Ok((
+            Self {
+                data_root,
+                cache_root: dirs.cache_dir().to_path_buf(),
+            },
+            warnings,
+        ))
     }
 
     pub fn isolated(root: impl AsRef<Path>) -> Self {

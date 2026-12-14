@@ -1,4 +1,5 @@
 mod cache;
+mod data_dir;
 mod history;
 mod http;
 mod lock;

@@ -59,7 +59,10 @@ error; `check` never relies on stale reports. See
 [Data freshness](https://felixscherz.github.io/yaait/usage/#data-freshness).
 
 Every fetched report and every failed fetch is recorded in a SQLite database
-in the data directory, so usage can be compared over time. `yaait history`
+in the data directory (`$XDG_DATA_HOME/yaait` on Linux and macOS), so usage
+can be compared over time. On macOS, data from earlier versions moves there
+from `~/Library/Application Support/yaait` on the first run; see
+[Data location](https://felixscherz.github.io/yaait/usage/#data-location). `yaait history`
 shows it, newest first, and `yaait remove` deletes a tracker's history:
 
 ```sh
