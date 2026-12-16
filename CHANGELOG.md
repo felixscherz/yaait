@@ -2,6 +2,41 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.5.0] - 2026-12-16
+
+### Added
+
+- Add Moonshot API balance provider (#10)
+- Add a per-tracker assessment to usage reports
+- Add a check command that passes or fails on remaining budget
+- Add --max-age and serve stale reports when a fetch fails
+- Record usage history in SQLite and add a history command
+- Project burn rate and run-out from usage history
+- Follow XDG_DATA_HOME on macOS and move data from Application Support
+
+### Changed
+
+- Decide the check outcome in the domain
+- Let the application own the usage cache
+
+### Fixed
+
+- Show month-to-date spend for LiteLLM trackers without a budget
+- Report exhausted budgets instead of provider errors (#8)
+- Accept spent keys at setup and fall back to window spend (#11)
+- Tighten tracker assessment edge cases
+- Tolerate null unlimited flags
+- Exit by decided outcomes and refine thresholds
+- Write credentials before the manifest on setup
+- Address review findings
+- Store tracker generations at microsecond precision
+- Compare generations at microseconds and refine projections
+- Harden the macOS data move against races and unmovable layouts
+
+### Testing
+
+- Expect microsecond tracker generations
+
 ## [0.4.0] - 2026-09-25
 
 ### Added
