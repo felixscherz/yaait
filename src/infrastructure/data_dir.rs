@@ -258,7 +258,9 @@ fn canonical(path: &Path) -> PathBuf {
     resolved
 }
 
-#[cfg(test)]
+// The move only runs on macOS, and Windows cannot rename a directory while
+// its lock file is open, so these tests use Unix paths and semantics.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::infrastructure::WriterLock;
@@ -384,7 +386,6 @@ mod tests {
         assert!(!gone.exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn the_same_directory_through_a_symlink_is_not_moved() {
         let temp = tempfile::tempdir().unwrap();
@@ -413,7 +414,6 @@ mod tests {
         assert!(!legacy.join("sub").exists());
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_symlinked_new_directory_is_refused_for_good() {
         let temp = tempfile::tempdir().unwrap();

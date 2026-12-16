@@ -18,3 +18,7 @@ targets = [
     "aarch64-pc-windows-msvc",
 ]
 hosting = "github"
+
+[dist.github-custom-runners]
+# GitHub no longer accepts the macos-14 runner dist picks by default.
+aarch64-apple-darwin = "macos-15"
