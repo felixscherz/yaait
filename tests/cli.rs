@@ -714,7 +714,7 @@ fn litellm_without_a_budget_shows_spend_in_human_and_json_usage() {
                     let block = &stdout[start..];
                     assert_eq!(block.starts_with("    observed: "), details, "{stdout}");
                     assert!(
-                        block.contains(&format!("{observed}    Spend this month: {spend}")),
+                        block.contains(&format!("{observed}    Month-to-date spend: {spend}")),
                         "{stdout}"
                     );
                 }

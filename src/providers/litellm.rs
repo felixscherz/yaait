@@ -360,7 +360,7 @@ fn metric_descriptors() -> Vec<MetricDescriptor> {
             "request",
         ),
         ("budget", "Budget", MetricKind::Quota, "usd"),
-        ("month-spend", "Spend this month", MetricKind::Counter, "usd"),
+        ("month-spend", "Month-to-date spend", MetricKind::Counter, "usd"),
     ]
     .into_iter()
     .map(|(id, label, kind, unit)| MetricDescriptor {
@@ -787,7 +787,7 @@ fn into_report(
         metrics.push(UsageMetric {
             tier: MetricTier::Primary,
             fallback: false,
-            ..counter_metric("month-spend", "Spend this month", "usd", spend, "month")
+            ..counter_metric("month-spend", "Month-to-date spend", "usd", spend, "month")
         });
     } else if let Some(spend) = metrics.iter_mut().find(|metric| metric.id == "spend") {
         spend.tier = MetricTier::Primary;
